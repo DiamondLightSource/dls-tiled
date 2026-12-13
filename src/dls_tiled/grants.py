@@ -39,6 +39,7 @@ import time
 import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -203,9 +204,29 @@ class GrantCompiler:
         self.etag: str | None = None
         self.last_sync: float | None = None
 
+    def _local_path(self) -> Path | None:
+        if self.bundle_url.startswith("file://"):
+            return Path(self.bundle_url.removeprefix("file://"))
+        if "://" not in self.bundle_url:
+            return Path(self.bundle_url)
+        return None
+
     async def sync(self, client: httpx.AsyncClient) -> bool:
         """Fetch the bundle; if it changed, rewrite the grants. Returns whether
-        the grants were rewritten."""
+        the grants were rewritten. A local file (a path or file:// URL) stands
+        in for the bundle server, with its mtime and size as the ETag."""
+        if (path := self._local_path()) is not None:
+            stat = path.stat()
+            etag = f"{stat.st_mtime_ns}-{stat.st_size}"
+            if etag == self.etag:
+                self.last_sync = time.time()
+                return False
+            await write_grants(
+                self.engine, compile_grants(data_from_bundle(path.read_bytes()))
+            )
+            self.etag, self.last_sync = etag, time.time()
+            logger.info("Wrote grants from %s", path)
+            return True
         headers = dict(self.headers)
         if self.etag is not None:
             headers["If-None-Match"] = self.etag

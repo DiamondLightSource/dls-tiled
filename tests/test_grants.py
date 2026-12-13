@@ -125,3 +125,13 @@ async def test_compiler_rewrites_only_when_the_etag_changes(tmp_path):
     assert count == sum(
         len(s) for p in compile_grants(DATA).values() for s in p.values()
     )
+
+
+async def test_compiler_reads_a_local_file(tmp_path):
+    path = tmp_path / "data.json"
+    path.write_text(json.dumps({"diamond": {"data": DATA}}))
+    compiler = GrantCompiler(str(path), f"sqlite:///{tmp_path}/c.db")
+    async with httpx.AsyncClient() as client:
+        assert await compiler.sync(client) is True
+        assert await compiler.sync(client) is False
+    await compiler.close()
