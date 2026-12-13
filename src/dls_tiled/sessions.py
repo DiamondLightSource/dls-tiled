@@ -12,6 +12,7 @@ bounded number at once.
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -124,6 +125,11 @@ class SessionService:
         self.client_id = client_id
         self.client_secret = client_secret or os.environ.get("GRAPH_CLIENT_SECRET")
         self.token = token or os.environ.get("GRAPH_TOKEN")
+        # A fixed token is used as it is; a client-credentials one is fetched
+        # again shortly before it expires (or after a 401).
+        self._fetches_token = self.token is None and bool(token_url)
+        self._expires = 0.0
+        self._token_lock = asyncio.Lock()
         self._client = httpx.AsyncClient(timeout=120, transport=transport)
 
     async def __aenter__(self):
@@ -132,8 +138,11 @@ class SessionService:
     async def __aexit__(self, *exc):
         await self._client.aclose()
 
-    async def _headers(self) -> dict[str, str]:
-        if self.token is None and self.token_url:
+    async def _fetch_token(self, stale: str | None) -> None:
+        async with self._token_lock:
+            if self.token != stale:  # another query fetched one meanwhile
+                return
+            assert self.token_url is not None
             response = await self._client.post(
                 self.token_url,
                 data={
@@ -143,15 +152,34 @@ class SessionService:
                 },
             )
             response.raise_for_status()
-            self.token = response.json()["access_token"]
+            body = response.json()
+            self.token = body["access_token"]
+            lifetime = float(body.get("expires_in", 300))
+            self._expires = time.monotonic() + lifetime - min(30, lifetime / 2)
+
+    async def _headers(self) -> dict[str, str]:
+        if self._fetches_token and (
+            self.token is None or time.monotonic() >= self._expires
+        ):
+            await self._fetch_token(self.token)
         return {"Authorization": f"Bearer {self.token}"} if self.token else {}
 
-    async def query(self, query: str, **variables) -> dict:
+    async def _post(
+        self, query: str, variables: dict
+    ) -> tuple[httpx.Response, str | None]:
+        headers = await self._headers()
+        used = self.token
         response = await self._client.post(
-            self.url,
-            json={"query": query, "variables": variables},
-            headers=await self._headers(),
+            self.url, json={"query": query, "variables": variables}, headers=headers
         )
+        return response, used
+
+    async def query(self, query: str, **variables) -> dict:
+        response, used = await self._post(query, variables)
+        if response.status_code == 401 and self._fetches_token:
+            # Revoked or expired early: fetch a new token and try once more
+            await self._fetch_token(used)
+            response, _ = await self._post(query, variables)
         response.raise_for_status()
         body = response.json()
         if body.get("errors"):

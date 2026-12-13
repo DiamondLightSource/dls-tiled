@@ -4,6 +4,7 @@ import httpx
 import pytest
 from tiled.catalog import from_uri
 
+from dls_tiled import sessions as sessions_module
 from dls_tiled.hydrate import hydrate
 from dls_tiled.sessions import SessionService
 
@@ -113,3 +114,55 @@ async def test_hydrate_makes_tagged_folders_once(tmp_path):
         assert count.scalar() == 1 + 2 + 6 + 12
     finally:
         await catalog.shutdown()
+
+
+class TokenGraph:
+    """A token endpoint handing out short-lived numbered tokens, and a graph
+    that refuses all but the newest."""
+
+    def __init__(self, expires_in):
+        self.expires_in = expires_in
+        self.issued = 0
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            self.issued += 1
+            return httpx.Response(
+                200,
+                json={"access_token": f"t{self.issued}", "expires_in": self.expires_in},
+            )
+        if request.headers["authorization"] != f"Bearer t{self.issued}":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"data": {"instruments": [{"name": "i22"}]}})
+
+
+def token_service(graph: TokenGraph) -> SessionService:
+    return SessionService(
+        GRAPH,
+        token_url="https://auth.example/token",
+        client_id="c",
+        client_secret="s",
+        transport=httpx.MockTransport(graph.handler),
+    )
+
+
+async def test_token_is_fetched_again_when_it_expires(monkeypatch):
+    graph = TokenGraph(expires_in=300)
+    now = [1000.0]
+    monkeypatch.setattr(sessions_module.time, "monotonic", lambda: now[0])
+    async with token_service(graph) as service:
+        assert await service.instruments() == ["i22"]
+        assert await service.instruments() == ["i22"]
+        assert graph.issued == 1
+        now[0] += 280  # within 30 s of expiry
+        assert await service.instruments() == ["i22"]
+        assert graph.issued == 2
+
+
+async def test_401_fetches_a_new_token_once():
+    graph = TokenGraph(expires_in=300)
+    async with token_service(graph) as service:
+        assert await service.instruments() == ["i22"]
+        graph.issued += 1  # the server revoked t1
+        assert await service.instruments() == ["i22"]
+        assert graph.issued == 3
