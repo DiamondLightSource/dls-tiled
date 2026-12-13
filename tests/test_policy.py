@@ -1,453 +1,294 @@
+"""The policy against a real (SQLite) catalog, with grants from the compiler."""
+
 import base64
+import collections
 import json
 import uuid
-from types import SimpleNamespace
-from typing import Any
 
 import httpx
 import pytest
-from fastapi import HTTPException
-from pydantic import HttpUrl, SecretStr
-from tiled.access_control import access_policies
-from tiled.access_control.access_policies import ALL_ACCESS, NO_ACCESS
-from tiled.config import parse_configs
-from tiled.queries import AccessBlobFilter
+from pydantic import SecretStr
+from tiled.access_control.access_policies import ALL_ACCESS
+from tiled.access_control.protocols import ApprovedAccessTags
+from tiled.catalog import from_uri
 from tiled.server.schemas import Principal, PrincipalType
+from tiled.server.utils import filter_for_access
+from tiled.structures.core import StructureFamily
 
+from authz_data import DATA
 from dls_tiled import policy as policy_module
-from dls_tiled.policy import (
-    SERVICE_ACCOUNT_TAGS_TTL,
-    USER_TAGS_TTL,
-    DiamondOpenPolicyAgentAuthorizationPolicy,
-    _check_principal,
+from dls_tiled.grants import (
+    READ,
+    USER_PROCESSED,
+    WRITER_RAW,
+    compile_grants,
+    write_grants,
 )
+from dls_tiled.policy import DiamondAccessPolicy
 
-OPA = "http://opa.example:8181/v1/data/"
-AUDIENCE = "tiled-audience"
-BLOB_TAG = '{"proposal": "cm1234", "visit": 5, "beamline": "i22"}'
-BLOB_FIELDS = {"proposal": "cm1234", "visit": 5, "beamline": "i22"}
-
-# async tests run on anyio's pytest plugin, which ships with tiled's httpx
 pytestmark = pytest.mark.anyio
 
+OPA = "http://opa.example:8181/v1/data/"
 
-def make_principal(
-    type: PrincipalType = PrincipalType.user, token: str | None = "the-token"
-) -> Principal:
+# key path -> the tag the policy stamps on it
+TREE = {
+    ("i22",): "i22",
+    ("i22", "cm12345-1"): "12345-1",
+    ("i22", "cm12345-1", "raw"): "raw",
+    ("i22", "cm12345-1", "raw", "run1"): "raw",
+    ("i22", "cm12345-1", "processed"): "processed",
+    ("i22", "cm12345-1", "processed", "p1"): "processed",
+    ("i22", "cm12345-2"): "12345-2",
+    ("i22", "cm12345-2", "raw"): "raw",
+    ("i22", "cm12345-2", "raw", "run2"): "raw",
+    ("p46",): "p46",
+    ("p46", "mx67890-1"): "67890-1",
+    ("p46", "mx67890-1", "raw"): "raw",
+    ("p46", "mx67890-1", "processed"): "processed",
+}
+
+
+def token(**claims) -> str:
+    def part(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+    return f"{part({'alg': 'none'})}.{part(claims)}.sig"
+
+
+def principal(**claims) -> Principal:
     return Principal(
         uuid=uuid.uuid4(),
-        type=type,
-        access_token=SecretStr(token) if token is not None else None,
+        type=PrincipalType.user,
+        access_token=SecretStr(token(**claims)),
+    )
+
+
+def user(fedid):
+    return principal(fedid=fedid, azp="tiled-cli")
+
+
+def writer(instrument):
+    return principal(
+        beamline=instrument,
+        azp=f"{instrument}-blueapi",
+        realm_access={"roles": ["instrument"]},
     )
 
 
 @pytest.fixture
-def policy() -> DiamondOpenPolicyAgentAuthorizationPolicy:
-    return DiamondOpenPolicyAgentAuthorizationPolicy(
-        authorization_provider=HttpUrl(OPA), token_audience=AUDIENCE
+async def catalog(tmp_path):
+    adapter = from_uri(
+        f"sqlite:///{tmp_path}/catalog.db",
+        writable_storage=str(tmp_path / "data"),
+        init_if_not_exists=True,
     )
+    await adapter.startup()
+    await write_grants(adapter.context.engine, compile_grants(DATA))
+    for path, tag in TREE.items():
+        parent = await adapter.lookup_adapter(list(path[:-1]))
+        await parent.create_node(
+            StructureFamily.container,
+            metadata={},
+            key=path[-1],
+            access_tags=ApprovedAccessTags({tag}),
+        )
+    yield adapter
+    await adapter.shutdown()
 
 
 @pytest.fixture
-def user() -> Principal:
-    return make_principal()
+async def policy(catalog):
+    policy = DiamondAccessPolicy(
+        OPA, token_audience="tiled-testing", admin_clients=["tiled-sync"]
+    )
+    await policy.access_tags_parser.connect(catalog.context.database_settings)
+    return policy
+
+
+async def visible(catalog, policy, who, path=()) -> list[str]:
+    """The children of path that `who` can list, walking down as tiled does."""
+    metrics = collections.defaultdict(lambda: {"dur": 0})
+    entry = catalog
+    for segment in [None, *path]:
+        if segment is not None:
+            entry = await entry.lookup_adapter([segment])
+        entry = await filter_for_access(
+            entry, policy, who, None, set(), ["read:metadata"], metrics
+        )
+    if not hasattr(entry, "items_range"):  # tiled's EMPTY_NODE
+        return []
+    return sorted(key for key, _ in await entry.items_range(0, None))
+
+
+async def test_user_sees_only_their_sessions(catalog, policy):
+    alice = user("alice")
+    assert await visible(catalog, policy, alice) == ["i22"]
+    assert await visible(catalog, policy, alice, ["i22"]) == ["cm12345-1"]
+    assert await visible(catalog, policy, alice, ["i22", "cm12345-1"]) == [
+        "processed",
+        "raw",
+    ]
+    assert await visible(catalog, policy, alice, ["i22", "cm12345-1", "raw"]) == [
+        "run1"
+    ]
+
+
+async def test_proposal_member_and_instrument_admin(catalog, policy):
+    assert await visible(catalog, policy, user("bob")) == ["p46"]
+    carol = user("carol")
+    assert await visible(catalog, policy, carol, ["i22"]) == ["cm12345-1", "cm12345-2"]
+
+
+async def test_nobody_sees_nothing(catalog, policy):
+    assert await visible(catalog, policy, user("dave")) == []
+    assert await visible(catalog, policy, principal(azp="someone")) == []
+
+
+async def test_writer_sees_raw_not_processed(catalog, policy):
+    p46 = writer("p46")
+    assert await visible(catalog, policy, p46) == ["p46"]
+    assert await visible(catalog, policy, p46, ["p46", "mx67890-1"]) == ["raw"]
+
+
+async def test_admins_see_everything(catalog, policy):
+    for who in (user("admin"), principal(azp="tiled-sync")):
+        assert (
+            await policy.filters(catalog, who, None, set(), {"read:metadata"})
+            == ALL_ACCESS
+        )
+
+
+async def test_instrument_role_needs_the_role(catalog, policy):
+    # a beamline claim alone (e.g. blueapi's older service accounts) is no writer
+    assert await visible(catalog, policy, principal(beamline="p46")) == []
+
+
+async def scopes(catalog, policy, who, path):
+    node = await catalog.lookup_adapter(list(path))
+    return set(await policy.allowed_scopes(node, who, None, set()))
+
+
+async def test_allowed_scopes_by_role_and_kind(catalog, policy):
+    alice, p46 = user("alice"), writer("p46")
+    assert await scopes(catalog, policy, alice, ["i22", "cm12345-1", "raw"]) == READ
+    assert (
+        await scopes(catalog, policy, alice, ["i22", "cm12345-1", "processed"])
+        == USER_PROCESSED
+    )
+    assert await scopes(catalog, policy, alice, ["i22", "cm12345-1"]) == READ
+    assert await scopes(catalog, policy, p46, ["p46", "mx67890-1", "raw"]) == WRITER_RAW
+    assert (
+        await scopes(catalog, policy, p46, ["p46", "mx67890-1", "processed"]) == set()
+    )
+    assert await scopes(catalog, policy, p46, ["p46", "mx67890-1"]) == {"read:metadata"}
+    # the root carries the public tag
+    assert await scopes(catalog, policy, user("dave"), []) == READ
 
 
 class FakeOPA:
-    """Records POSTs to the policy decision point and answers from a URL map."""
-
-    def __init__(self, responses: dict[str, Any]):
-        self.responses = responses
-        self.requests: list[tuple[str, dict]] = []
+    def __init__(self, answer):
+        self.answer = answer
+        self.inputs: list[dict] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        self.requests.append((url, json.loads(request.content)))
-        return httpx.Response(200, json=self.responses[url])
+        assert str(request.url) == OPA + "tiled/user_session"
+        self.inputs.append(json.loads(request.content)["input"])
+        return httpx.Response(200, json={"result": self.answer} if self.answer else {})
 
 
 @pytest.fixture
-def opa(monkeypatch) -> FakeOPA:
-    fake = FakeOPA({})
-    real_client = httpx.AsyncClient
-
-    def client(*args, **kwargs):
-        return real_client(*args, transport=httpx.MockTransport(fake.handler), **kwargs)
-
-    monkeypatch.setattr(access_policies.httpx, "AsyncClient", client)
+def opa(monkeypatch):
+    fake = FakeOPA(["some-tags"])
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        policy_module.httpx,
+        "AsyncClient",
+        lambda *a, **k: real(*a, transport=httpx.MockTransport(fake.handler), **k),
+    )
     return fake
 
 
-# --- build_input: the OPA input document ---------------------------------------
+def blob(**fields):
+    return frozenset({json.dumps(fields)})
 
 
-def test_build_input_without_access_blob(policy, user):
-    body = json.loads(policy.build_input(user, None, set()))
-
-    assert body == {"input": {"audience": AUDIENCE, "token": "the-token"}}
+PROCESSED = blob(instrument="i22", session="cm12345-1", kind="processed")
+RAW_P46 = blob(instrument="p46", session="mx67890-1", kind="raw")
 
 
-def test_build_input_with_diamond_access_blob(policy, user):
-    body = json.loads(policy.build_input(user, None, set(), {"tags": [BLOB_TAG]}))
-
-    assert body["input"] == {"audience": AUDIENCE, "token": "the-token", **BLOB_FIELDS}
+async def test_user_creates_processed(policy, opa):
+    assert await policy.init_node(user("alice"), None, set(), PROCESSED) == (
+        True,
+        {"processed"},
+    )
+    (sent,) = opa.inputs
+    assert sent["beamline"] == "i22"
+    assert (sent["proposal"], sent["visit"]) == ("12345", 1)
+    assert sent["audience"] == "tiled-testing"
 
 
 @pytest.mark.parametrize(
-    "tag, fields",
+    "tags",
     [
-        ('{"beamline": "i22"}', {"beamline": "i22"}),
-        (
-            '{"beamline": "i22", "proposal": "cm1234"}',
-            {"beamline": "i22", "proposal": "cm1234"},
-        ),
+        blob(instrument="i22", session="cm12345-1", kind="raw"),
+        blob(instrument="i22", session="cm12345-1"),
+        blob(instrument="i22"),
+        None,
     ],
 )
-def test_build_input_with_container_blob(policy, user, tag, fields):
-    # Beamline and proposal containers have no visit; absent fields aren't sent.
-    body = json.loads(policy.build_input(user, None, set(), {"tags": [tag]}))
-
-    assert body["input"] == {"audience": AUDIENCE, "token": "the-token", **fields}
-
-
-def test_build_input_with_session_int(policy, user):
-    body = json.loads(policy.build_input(user, None, set(), {"tags": ["98765"]}))
-
-    assert body["input"] == {
-        "audience": AUDIENCE,
-        "token": "the-token",
-        "session": "98765",
-    }
+async def test_user_creates_nothing_else(policy, opa, tags):
+    with pytest.raises(ValueError):
+        await policy.init_node(user("alice"), None, set(), tags)
+    assert opa.inputs == []
 
 
-def test_build_input_uses_first_tag_only(policy, user):
-    blob = {"tags": ["98765", BLOB_TAG]}
-
-    body = json.loads(policy.build_input(user, None, set(), blob))
-
-    assert body["input"]["session"] == "98765"
-    assert "proposal" not in body["input"]
+async def test_opa_refusal_is_final(policy, opa):
+    opa.answer = None
+    with pytest.raises(ValueError):
+        await policy.init_node(user("alice"), None, set(), PROCESSED)
 
 
-@pytest.mark.parametrize("blob", [{}, {"tags": []}, {"user": "someone"}])
-def test_build_input_ignores_blob_without_tags(policy, user, blob):
-    body = json.loads(policy.build_input(user, None, set(), blob))
-
-    assert body["input"] == {"audience": AUDIENCE, "token": "the-token"}
+async def test_writer_creates_its_raw(policy, opa):
+    assert await policy.init_node(writer("p46"), None, set(), RAW_P46) == (
+        True,
+        {"raw"},
+    )
 
 
 @pytest.mark.parametrize(
-    "tag, fields",
+    "tags",
     [
-        ("beamline:i22", {"beamline": "i22"}),
-        ("beamline:i22,proposal:12345", {"beamline": "i22", "proposal": "12345"}),
-        (
-            "beamline:i22,proposal:12345,session:12345-1",
-            {"beamline": "i22", "proposal": "12345", "session": "12345-1"},
-        ),
-        ("beamline:i22,unknown:x", {"beamline": "i22"}),
+        blob(instrument="p46", session="mx67890-1", kind="processed"),
+        blob(instrument="p46", session="mx67890-1"),
+        blob(instrument="p46"),
+        blob(instrument="i22", session="cm12345-1", kind="raw"),
     ],
 )
-def test_build_input_with_composite_tag(policy, user, tag, fields):
-    body = json.loads(policy.build_input(user, None, set(), {"tags": [tag]}))
-
-    assert body["input"] == {"audience": AUDIENCE, "token": "the-token", **fields}
-
-
-def test_build_input_ignores_unparseable_tag(policy, user):
-    blob = {"tags": ['{"proposal": 1}']}
-
-    body = json.loads(policy.build_input(user, None, set(), blob))
-
-    assert body["input"] == {"audience": AUDIENCE, "token": "the-token"}
+async def test_writer_creates_nothing_else(policy, opa, tags):
+    with pytest.raises(ValueError):
+        await policy.init_node(writer("p46"), None, set(), tags)
 
 
-async def test_allowed_scopes_on_migrated_node(policy, user, opa):
-    # tiled sends a node's own tag when reading it; this used to raise.
-    opa.responses[f"{OPA}tiled/scopes"] = {"result": ["read:metadata"]}
-    node = SimpleNamespace(
-        access_blob={"tags": ["beamline:i22,proposal:12345,session:12345-1"]}
+async def test_admin_creates_without_opa(policy, opa):
+    assert await policy.init_node(
+        principal(azp="tiled-sync"), None, set(), PROCESSED
+    ) == (
+        True,
+        {"processed"},
     )
-
-    scopes = await policy.allowed_scopes(node, user, None, set())
-
-    assert scopes == {"read:metadata"}
-    assert opa.requests[0][1]["input"]["session"] == "12345-1"
+    assert opa.inputs == []
 
 
-def test_build_input_omits_token_when_absent(policy):
-    body = json.loads(policy.build_input(make_principal(token=None), None, set()))
-
-    assert body["input"] == {"audience": AUDIENCE}
-
-
-def test_build_input_omits_token_for_service_principal(policy):
-    service = make_principal(type=PrincipalType.service)
-
-    body = json.loads(policy.build_input(service, None, set()))
-
-    assert body["input"] == {"audience": AUDIENCE}
-
-
-# --- principal checks ----------------------------------------------------------
-
-
-def test_check_principal_none_is_401():
-    with pytest.raises(HTTPException) as exc:
-        _check_principal(None)
-
-    assert exc.value.status_code == 401
-    assert exc.value.headers == {"WWW-Authenticate": "Bearer"}
-
-
-def test_check_principal_service_is_401():
-    with pytest.raises(HTTPException) as exc:
-        _check_principal(make_principal(type=PrincipalType.service))
-
-    assert exc.value.status_code == 401
-    assert "service" in exc.value.detail
-
-
-def test_check_principal_user_passes(user):
-    _check_principal(user)
-
-
-async def test_filters_rejects_service_principal(policy, opa):
-    service = make_principal(type=PrincipalType.service)
-
-    with pytest.raises(HTTPException) as exc:
-        await policy.filters(None, service, None, set(), {"read:metadata"})
-
-    assert exc.value.status_code == 401
-    assert opa.requests == []
-
-
-async def test_init_node_rejects_missing_principal(policy, opa):
-    with pytest.raises(HTTPException) as exc:
-        await policy.init_node(None, None, set(), {"tags": [BLOB_TAG]})  # type: ignore
-
-    assert exc.value.status_code == 401
-    assert opa.requests == []
-
-
-# --- filters -------------------------------------------------------------------
-
-
-async def test_filters_with_tags(policy, user, opa):
-    opa.responses[OPA + "tiled/user_sessions"] = {"result": ["1", "2"]}
-
-    filters = await policy.filters(None, user, None, set(), {"read:metadata"})
-
-    assert filters == [AccessBlobFilter(tags=["1", "2"], user_id=None)]
-    assert opa.requests == [
-        (
-            OPA + "tiled/user_sessions",
-            {"input": {"audience": AUDIENCE, "token": "the-token"}},
-        )
-    ]
-
-
-async def test_filters_wildcard_is_all_access(policy, user, opa):
-    opa.responses[OPA + "tiled/user_sessions"] = {"result": ["*"]}
-
-    assert await policy.filters(None, user, None, set(), set()) is ALL_ACCESS
-
-
-async def test_filters_without_result_is_no_access(policy, user, opa):
-    opa.responses[OPA + "tiled/user_sessions"] = {}
-
-    assert await policy.filters(None, user, None, set(), set()) is NO_ACCESS
-
-
-def jwt(claims: dict) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
-    return f"header.{payload.decode()}.signature"
-
-
-@pytest.fixture
-def clock(monkeypatch) -> list[float]:
-    now = [1000.0]
-    monkeypatch.setattr(policy_module.time, "monotonic", lambda: now[0])
-    return now
-
-
-@pytest.mark.parametrize(
-    "token, ttl",
-    [
-        (jwt({"fedid": "abc12345"}), USER_TAGS_TTL),
-        (jwt({"fedid": "abc12345", "beamline": "i22"}), USER_TAGS_TTL),
-        (jwt({"beamline": "i22"}), SERVICE_ACCOUNT_TAGS_TTL),
-        ("not-a-jwt", USER_TAGS_TTL),  # unreadable: the shorter TTL
-    ],
-)
-async def test_filters_cached_until_ttl(policy, opa, clock, token, ttl):
-    opa.responses[OPA + "tiled/user_sessions"] = {"result": ["beamline:i22"]}
-    user = make_principal(token=token)
-
-    first = await policy.filters(None, user, None, set(), set())
-    clock[0] += ttl - 1
-    assert await policy.filters(None, user, None, set(), set()) is first
-    assert len(opa.requests) == 1
-    clock[0] += 2
-    await policy.filters(None, user, None, set(), set())
-    assert len(opa.requests) == 2
-
-
-async def test_filters_cache_is_per_token(policy, opa, clock):
-    opa.responses[OPA + "tiled/user_sessions"] = {"result": ["beamline:i22"]}
-
-    for token in ("token-a", "token-b"):
-        await policy.filters(None, make_principal(token=token), None, set(), set())
-
-    assert len(opa.requests) == 2
-
-
-async def test_filters_no_result_not_cached(policy, user, opa, clock):
-    opa.responses[OPA + "tiled/user_sessions"] = {}
-    assert await policy.filters(None, user, None, set(), set()) is NO_ACCESS
-
-    opa.responses[OPA + "tiled/user_sessions"] = {"result": ["*"]}
-    assert await policy.filters(None, user, None, set(), set()) is ALL_ACCESS
-
-
-# --- init_node -----------------------------------------------------------------
-
-
-async def test_init_node_empty_blob_public_skips_opa(policy, user, opa):
-    assert await policy.init_node(user, None, set(), None) == (True, None)
-    assert opa.requests == []
-
-
-async def test_init_node_empty_blob_not_public(user, opa):
-    policy = DiamondOpenPolicyAgentAuthorizationPolicy(
-        authorization_provider=HttpUrl(OPA),
-        token_audience=AUDIENCE,
-        empty_access_blob_public=False,
+async def test_retagging_is_admin_only(catalog, policy):
+    node = await catalog.lookup_adapter(["i22", "cm12345-1", "processed"])
+    assert await policy.modify_node(node, user("alice"), None, set(), PROCESSED) == (
+        False,
+        {"processed"},
     )
-
-    assert await policy.init_node(user, None, set(), None) == (False, None)
-    assert opa.requests == []
-
-
-async def test_init_node_returns_tags_from_opa(policy, user, opa):
-    # the session's own tag first, then its ancestors' grant tags
-    tags = [
-        "beamline:i22,proposal:1234,session:1234-5",
-        "beamline:i22,proposal:1234",
-        "beamline:i22",
-    ]
-    opa.responses[OPA + "tiled/user_session"] = {"result": tags}
-
-    result = await policy.init_node(user, None, set(), {"tags": [BLOB_TAG]})
-
-    assert result == (True, {"tags": tags})
-    assert opa.requests == [
-        (
-            OPA + "tiled/user_session",
-            {"input": {"audience": AUDIENCE, "token": "the-token", **BLOB_FIELDS}},
-        )
-    ]
-
-
-async def test_init_node_denied(policy, user, opa):
-    opa.responses[OPA + "tiled/user_session"] = {}
-
-    with pytest.raises(ValueError, match="Permission denied"):
-        await policy.init_node(user, None, set(), {"tags": [BLOB_TAG]})
-
-
-# --- modify_node ---------------------------------------------------------------
-
-
-async def test_modify_node_identical_blob_skips_opa(policy, user, opa):
-    node = SimpleNamespace(access_blob={"tags": ["1"]})
-
-    result = await policy.modify_node(node, user, None, set(), {"tags": ["1"]})
-
-    assert result == (False, {"tags": ["1"]})
-    assert opa.requests == []
-
-
-@pytest.mark.parametrize("allowed", [True, False])
-async def test_modify_node_asks_opa(policy, user, opa, allowed):
-    opa.responses[OPA + "tiled/modify_session"] = {"result": allowed}
-    node = SimpleNamespace(access_blob={"tags": ["1"]})
-
-    result = await policy.modify_node(node, user, None, set(), {"tags": ["2"]})
-
-    assert result == (allowed, {"tags": ["2"]})
-    assert opa.requests == [
-        (
-            OPA + "tiled/modify_session",
-            {"input": {"audience": AUDIENCE, "token": "the-token", "session": "2"}},
-        )
-    ]
-
-
-async def test_modify_node_denied(policy, user, opa):
-    opa.responses[OPA + "tiled/modify_session"] = {"result": "not-a-bool"}
-    node = SimpleNamespace(access_blob={"tags": ["1"]})
-
-    with pytest.raises(ValueError, match="Permission denied"):
-        await policy.modify_node(node, user, None, set(), {"tags": ["2"]})
-
-
-# --- allowed_scopes (inherited from ExternalPolicyDecisionPoint) ---------------
-
-
-async def test_allowed_scopes_sends_node_blob(policy, user, opa):
-    opa.responses[OPA + "tiled/scopes"] = {"result": ["read:metadata", "read:data"]}
-    node = SimpleNamespace(access_blob={"tags": [BLOB_TAG]})
-
-    scopes = await policy.allowed_scopes(node, user, None, set())
-
-    assert scopes == {"read:metadata", "read:data"}
-    assert opa.requests == [
-        (
-            OPA + "tiled/scopes",
-            {"input": {"audience": AUDIENCE, "token": "the-token", **BLOB_FIELDS}},
-        )
-    ]
-
-
-async def test_allowed_scopes_without_result_is_empty(policy, user, opa):
-    opa.responses[OPA + "tiled/scopes"] = {}
-
-    assert await policy.allowed_scopes(None, user, None, set()) == set()
-
-
-# --- loading through a tiled config --------------------------------------------
-
-
-def test_loads_from_tiled_config(tmp_path):
-    config_file = tmp_path / "config.yml"
-    config_file.write_text(
-        f"""
-access_control:
-  access_policy: dls_tiled.policy:DiamondOpenPolicyAgentAuthorizationPolicy
-  args:
-    authorization_provider: {OPA}
-    token_audience: {AUDIENCE}
-    create_node_endpoint: tiled/create
-    allowed_tags_endpoint: tiled/tags
-    scopes_endpoint: tiled/node_scopes
-    modify_node_endpoint: tiled/modify
-    empty_access_blob_public: false
-    provider: diamond
-trees:
-  - path: /
-    tree: tiled.examples.generated_minimal:tree
-"""
+    raw = blob(instrument="i22", session="cm12345-1", kind="raw")
+    with pytest.raises(ValueError):
+        await policy.modify_node(node, user("alice"), None, set(), raw)
+    assert await policy.modify_node(node, user("admin"), None, set(), raw) == (
+        True,
+        {"raw"},
     )
-
-    config = parse_configs(config_file)
-
-    policy = config.access_policy
-    assert isinstance(policy, DiamondOpenPolicyAgentAuthorizationPolicy)
-    assert policy._token_audience == AUDIENCE
-    assert policy._create_node == OPA + "tiled/create"
-    assert policy._user_tags == OPA + "tiled/tags"
-    assert policy._node_scopes == OPA + "tiled/node_scopes"
-    assert policy._modify_node == OPA + "tiled/modify"
-    assert policy._empty_access_blob_public is False
-    assert policy._provider == "diamond"

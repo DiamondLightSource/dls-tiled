@@ -1,92 +1,119 @@
-"""Diamond Light Source tiled access policy, backed by Open Policy Agent.
+"""Diamond Light Source tiled access policy.
 
-Ported from Zoheb Shaikh's diamond-tiled
-(https://github.com/DiamondLightSource/diamond-tiled).
+What a caller may see and do is read from tiled's access grant tables, which
+dls_tiled.grants fills from the authz data: listing is filtered with an
+AccessGrantsFilter (a join on access_grants in SQL) and a node's scopes are the
+scopes granted on its tags. OPA is asked only whether the caller may create a
+node in a session (init_node) or change a node's tags (modify_node).
+
+The caller's role comes from its (already verified) token:
+    instrument  the token has the instrument role and an instrument claim (and
+                no fedid): the writer service account of that instrument
+    user        anyone with a fedid
+Their tags and grants are described in dls_tiled.tags and dls_tiled.grants.
 """
 
 import base64
 import json
 import logging
 import time
+from collections.abc import Iterable
+from typing import Any
 
+import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, HttpUrl, TypeAdapter, ValidationError
-from starlette.status import (
-    HTTP_401_UNAUTHORIZED,
-)
-from tiled.access_control.access_policies import (
-    ALL_ACCESS,
-    NO_ACCESS,
-    ExternalPolicyDecisionPoint,
-    ResultHolder,
-)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine
+from starlette.status import HTTP_401_UNAUTHORIZED
+from tiled.access_control.access_policies import ALL_ACCESS, NO_ACCESS
+from tiled.access_control.access_tags import AccessTagsParser
+from tiled.access_control.protocols import AccessPolicy, normalize_access_tags
+from tiled.access_control.scopes import ALL_SCOPES, PUBLIC_SCOPES
 from tiled.adapters.protocols import BaseAdapter
-from tiled.queries import AccessBlobFilter
+from tiled.catalog import orm
+from tiled.queries import AccessGrantsFilter
 from tiled.server.schemas import Principal, PrincipalType
-from tiled.type_aliases import AccessBlob, AccessTags, Filters, Scopes
+from tiled.type_aliases import AccessTags, Filters, Scopes
+
+from .grants import writer_principal
+from .tags import SUPER_ADMIN_TAG, Kind, Target, parse_target
 
 logger = logging.getLogger(__name__)
 
-# How long a caller's user_sessions answer is reused before OPA is asked again,
-# so a change in authz takes up to this long to reach tiled. Service accounts
-# (tokens without a fedid, as tiled.rego tells them apart) change rarely.
-USER_TAGS_TTL = 60  # seconds
-SERVICE_ACCOUNT_TAGS_TTL = 450  # seconds, 7.5 minutes
+# How long a principal's super_admin status is reused before the grant tables
+# are asked again.
+ADMIN_TTL = 60  # seconds
 
 
-class DiamondAccessBlob(BaseModel):
-    """What blueapi asks for when creating a node at each level of the tree.
-
-    beamline alone for a beamline node, plus proposal for a proposal node,
-    plus visit for a session node.
-    """
-
-    beamline: str
-    # The full proposal code, e.g. "cm12345" - tiled.rego strips the leading
-    # letters itself where it needs the bare number.
-    proposal: str | None = None
-    visit: int | None = None
+class _Result(BaseModel):
+    result: Any = None
 
 
-# Maps a composite access tag's "key" (as produced by tiled.rego's
-# beamline_tag/proposal_tag/session_tag, e.g.
-# "beamline:i22,proposal:12345,session:12345-1") to the corresponding OPA
-# input field. All of these are strings on an existing node's tag - "session"
-# here is the "12345-1" proposal-visit pair, not the internal numeric session
-# id used by modify_session.
-_TAG_KEY_TO_INPUT_FIELD = {
-    "beamline": "beamline",
-    "proposal": "proposal",
-    "session": "session",
-}
+class GrantsParser(AccessTagsParser):
+    """AccessTagsParser (connected to the catalog database by tiled at
+    startup) with the batched lookup the policy needs."""
 
+    @property
+    def engine(self) -> AsyncEngine:
+        if self._engine is None:
+            raise RuntimeError("Not connected to the catalog database")
+        return self._engine
 
-def _parse_composite_tag(tag: str) -> dict[str, str]:
-    fields: dict[str, str] = {}
-    for part in tag.split(","):
-        key, _, value = part.partition(":")
-        field = _TAG_KEY_TO_INPUT_FIELD.get(key)
-        if field is not None:
-            fields[field] = value
-    return fields
-
-
-def _tags_ttl(token: str) -> int:
-    """How long to cache this token's tags. Reads the JWT payload unverified,
-    since tiled has already verified the token; one that can't be read gets the
-    shorter user TTL rather than the service-account one."""
-    try:
-        payload = token.split(".")[1]
-        claims = json.loads(
-            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    async def get_scopes_on_tags(self, tags: Iterable[str], principal: str) -> set[str]:
+        tags = list(tags)
+        if not tags:
+            return set()
+        statement = (
+            select(orm.AccessGrant.scope)
+            .distinct()
+            .join(orm.AccessTag, orm.AccessTag.id == orm.AccessGrant.tag_id)
+            .join(
+                orm.AccessTagsPrincipal,
+                orm.AccessTagsPrincipal.id == orm.AccessGrant.principal_id,
+            )
+            .where(orm.AccessTag.name.in_(tags))
+            .where(orm.AccessTagsPrincipal.name == principal)
         )
-        is_user = "fedid" in claims
+        async with self.engine.connect() as conn:
+            return {str(scope) for scope in (await conn.execute(statement)).scalars()}
+
+    async def any_public(self, tags: Iterable[str]) -> bool:
+        tags = list(tags)
+        if not tags:
+            return False
+        statement = select(orm.AccessTag.id).where(
+            orm.AccessTag.name.in_(tags), orm.AccessTag.is_public
+        )
+        async with self.engine.connect() as conn:
+            return (await conn.execute(statement)).first() is not None
+
+
+def token_claims(principal: Principal) -> dict[str, Any]:
+    """The claims of the principal's access token. Read unverified: tiled has
+    already verified the token to make the principal."""
+    if principal.access_token is None:
+        return {}
+    try:
+        payload = principal.access_token.get_secret_value().split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
     except (IndexError, ValueError, TypeError):
-        is_user = True
-    return USER_TAGS_TTL if is_user else SERVICE_ACCOUNT_TAGS_TTL
+        return {}
 
 
-def _check_principal(principal: Principal | None):
+def token_roles(claims: dict[str, Any]) -> set[str]:
+    "Keycloak's realm and client roles."
+    roles = set((claims.get("realm_access") or {}).get("roles") or [])
+    for client in (claims.get("resource_access") or {}).values():
+        roles.update(client.get("roles") or [])
+    return roles
+
+
+def _is_root(node: BaseAdapter) -> bool:
+    return getattr(getattr(node, "node", None), "id", None) == 0
+
+
+def _check_principal(principal: Principal | None) -> None:
     if not isinstance(principal, Principal):
         raise HTTPException(
             status_code=HTTP_401_UNAUTHORIZED,
@@ -102,114 +129,86 @@ def _check_principal(principal: Principal | None):
         )
 
 
-class DiamondOpenPolicyAgentAuthorizationPolicy(ExternalPolicyDecisionPoint):
+class DiamondAccessPolicy(AccessPolicy):
+    """
+    Parameters
+    ----------
+    authorization_provider
+        OPA's data API, e.g. http://opa:8181/v1/data/
+    token_audience
+        The audience OPA verifies tokens against, e.g. tiled-staging
+    create_node_endpoint
+        The OPA rule saying whether the caller may create a node for an
+        instrument, or a session of it (non-empty result: yes)
+    instrument_role
+        The token role of an instrument's writer service account
+    instrument_claim
+        The token claim naming that service account's instrument
+    admin_clients
+        Client ids (azp) of service accounts given full access, such as the
+        one the session sync cronjob uses
+    """
+
     def __init__(
         self,
-        authorization_provider: HttpUrl,
+        authorization_provider: HttpUrl | str,
         token_audience: str,
         create_node_endpoint: str = "tiled/user_session",
-        allowed_tags_endpoint: str = "tiled/user_sessions",
-        scopes_endpoint: str = "tiled/scopes",
-        modify_node_endpoint: str = "tiled/modify_session",
-        empty_access_blob_public: bool = True,
-        provider: str | None = None,
+        instrument_role: str = "instrument",
+        instrument_claim: str = "beamline",
+        admin_clients: list[str] | None = None,
     ):
+        self._create_node = str(authorization_provider) + create_node_endpoint
         self._token_audience = token_audience
-        self._type_adapter = TypeAdapter(DiamondAccessBlob | int)
-        # access token -> (monotonic expiry, filters)
-        self._filters_cache: dict[str, tuple[float, Filters]] = {}
+        self._instrument_role = instrument_role
+        self._instrument_claim = instrument_claim
+        self._admin_clients = set(admin_clients or [])
+        # tiled connects this to the catalog database at startup.
+        self.access_tags_parser = GrantsParser()
+        # principal name -> (monotonic expiry, is super_admin)
+        self._admin_cache: dict[str, tuple[float, bool]] = {}
 
-        super().__init__(
-            authorization_provider=authorization_provider,
-            create_node_endpoint=create_node_endpoint,
-            allowed_tags_endpoint=allowed_tags_endpoint,
-            scopes_endpoint=scopes_endpoint,
-            provider=provider,
-            modify_node_endpoint=modify_node_endpoint,
-            empty_access_blob_public=empty_access_blob_public,
-        )
+    # Who is calling
 
-    async def init_node(
-        self,
-        principal: Principal,
-        authn_access_tags: AccessTags | None,
-        authn_scopes: Scopes,
-        access_blob: AccessBlob | None = None,
-    ) -> tuple[bool, AccessBlob | None]:
-        _check_principal(principal)
-        if access_blob is None and self._empty_access_blob_public is not None:
-            return self._empty_access_blob_public, access_blob
-        decision = await self._get_external_decision(
-            self._create_node,
-            self.build_input(principal, authn_access_tags, authn_scopes, access_blob),
-            ResultHolder[list[str]],
-        )
-        if decision and decision.result is not None:
-            # The node's own tag first (build_input reads tags[0] back), then
-            # its ancestors' grant tags; see Node Tags in tiled.rego.
-            return (True, {"tags": decision.result})
-        raise ValueError("Permission denied not able to add the node")
+    def principal_name(self, claims: dict[str, Any]) -> str | None:
+        """The caller's name in the grant tables: their fedid, or for an
+        instrument's writer service account instrument:<instrument>."""
+        if fedid := claims.get("fedid"):
+            return str(fedid)
+        if self.instrument(claims) is not None:
+            return writer_principal(claims[self._instrument_claim])
+        return None
 
-    async def modify_node(
-        self,
-        node: BaseAdapter,
-        principal: Principal,
-        authn_access_tags: AccessTags | None,
-        authn_scopes: Scopes,
-        access_blob: AccessBlob | None,
-    ) -> tuple[bool, AccessBlob | None]:
-        _check_principal(principal)
-        if access_blob == node.access_blob:  # type: ignore
-            logger.info(
-                "Node access_blob not modified;"
-                f" access_blob is identical: {access_blob}"
-            )
-            return (False, node.access_blob)  # type: ignore
-        decision = await self._get_external_decision(
-            self._modify_node,
-            self.build_input(principal, authn_access_tags, authn_scopes, access_blob),
-            ResultHolder[bool],
-        )
-        if decision:
-            return (decision.result, access_blob)
-        raise ValueError("Permission denied not able to add the node")
-
-    def build_input(
-        self,
-        principal: Principal,
-        authn_access_tags: AccessTags | None,
-        authn_scopes: Scopes,
-        access_blob: AccessBlob | None = None,
-    ) -> str:
-        _input: dict[str, str | int] = {"audience": self._token_audience}
-
+    def instrument(self, claims: dict[str, Any]) -> str | None:
+        "The instrument of a writer service account's token, else None."
         if (
-            isinstance(principal, Principal)
-            and principal.type is PrincipalType.user
-            and principal.access_token is not None
+            not claims.get("fedid")
+            and self._instrument_role in token_roles(claims)
+            and isinstance(claims.get(self._instrument_claim), str)
         ):
-            _input["token"] = principal.access_token.get_secret_value()
+            return claims[self._instrument_claim]
+        return None
 
-        if (
-            access_blob is not None
-            and "tags" in access_blob
-            and len(access_blob["tags"]) > 0
-        ):
-            tag = access_blob["tags"][0]
-            try:
-                blob = self._type_adapter.validate_json(tag)
-            except ValidationError:
-                # Not a create-request JSON blob - it's a composite tag
-                # already assigned to an existing node (e.g. tiled checking
-                # scopes on a node before reading it).
-                blob = None
-                _input.update(_parse_composite_tag(tag))
-            if isinstance(blob, DiamondAccessBlob):
-                _input.update(blob.model_dump(exclude_none=True))
-            elif isinstance(blob, int):
-                _input["session"] = str(blob)
+    async def is_admin(self, claims: dict[str, Any]) -> bool:
+        if claims.get("azp") in self._admin_clients and not claims.get("fedid"):
+            return True
+        name = self.principal_name(claims)
+        if name is None:
+            return False
+        now = time.monotonic()
+        if (cached := self._admin_cache.get(name)) and cached[0] > now:
+            return cached[1]
+        admin = "read:metadata" in await self.access_tags_parser.get_scopes_on_tags(
+            [SUPER_ADMIN_TAG], name
+        )
+        if len(self._admin_cache) > 10_000:
+            self._admin_cache = {
+                k: v for k, v in self._admin_cache.items() if v[0] > now
+            }
+        self._admin_cache[name] = (now + ADMIN_TTL, admin)
+        return admin
 
-        return json.dumps({"input": _input})
+    # Reading
 
     async def filters(
         self,
@@ -220,31 +219,114 @@ class DiamondOpenPolicyAgentAuthorizationPolicy(ExternalPolicyDecisionPoint):
         scopes: Scopes,
     ) -> Filters:
         _check_principal(principal)
-        token = (
-            principal.access_token.get_secret_value()
-            if principal.access_token
-            else None
-        )
-        now = time.monotonic()
-        if token and (cached := self._filters_cache.get(token)) and cached[0] > now:
-            return cached[1]
-        tags = await self._get_external_decision(
-            self._user_tags,
-            self.build_input(principal, authn_access_tags, authn_scopes),
-            ResultHolder[list[str]],
-        )
-        if tags is None:
-            # Not cached, so OPA recovering takes effect at once.
-            return NO_ACCESS  # type: ignore
-        if tags.result == ["*"]:
-            filters = ALL_ACCESS
+        claims = token_claims(principal)
+        if await self.is_admin(claims):
+            return ALL_ACCESS
+        name = self.principal_name(claims)
+        if name is None:
+            return NO_ACCESS  # type: ignore[return-value]
+        return [AccessGrantsFilter(name, sorted(scopes))]
+
+    async def allowed_scopes(
+        self,
+        node: BaseAdapter,
+        principal: Principal,
+        authn_access_tags: AccessTags | None,
+        authn_scopes: Scopes,
+    ) -> Scopes:
+        _check_principal(principal)
+        tags = getattr(node, "access_tags", None)
+        claims = token_claims(principal)
+        if tags is None or await self.is_admin(claims):
+            return set(ALL_SCOPES)
+        allowed: set[str] = set()
+        if _is_root(node) or await self.access_tags_parser.any_public(tags):
+            # The root's tags come from the server config, not the database,
+            # so it is readable whatever they are; only admins write there.
+            allowed.update(PUBLIC_SCOPES)
+        if (name := self.principal_name(claims)) is not None:
+            allowed.update(await self.access_tags_parser.get_scopes_on_tags(tags, name))
+        return allowed
+
+    # Writing
+
+    async def _opa_allows(self, claims_token: str, target: Target) -> bool:
+        _input: dict[str, Any] = {
+            "audience": self._token_audience,
+            "token": claims_token,
+            "beamline": target.instrument,
+        }
+        if target.session is not None:
+            # The rule wants a proposal label; it strips the letters itself.
+            _input["proposal"] = str(target.proposal_number)
+            _input["visit"] = target.visit
+        async with httpx.AsyncClient() as client:
+            response = await client.post(self._create_node, json={"input": _input})
+        response.raise_for_status()
+        try:
+            return bool(TypeAdapter(_Result).validate_json(response.text).result)
+        except ValidationError:
+            return False
+
+    async def _may_create(self, principal: Principal, target: Target) -> None:
+        """Raise ValueError unless the caller may make a node at the target."""
+        claims = token_claims(principal)
+        if await self.is_admin(claims):
+            return
+        instrument = self.instrument(claims)
+        if instrument is not None:
+            # The writer writes scans under its instrument's raw folders (which
+            # are made beforehand), nothing else.
+            if target.instrument != instrument:
+                raise ValueError(
+                    f"An instrument:{instrument} service account cannot write "
+                    f"to {target.instrument}"
+                )
+            if target.kind is not Kind.raw:
+                raise ValueError("Instrument service accounts may only create raw data")
+        elif claims.get("fedid"):
+            # People make processed data only.
+            if target.kind is not Kind.processed:
+                raise ValueError("Users may only create nodes under processed")
         else:
-            filters = [AccessBlobFilter(tags=tags.result, user_id=None)]  # type: ignore
-        if token:
-            # ponytail: drops expired entries on every miss, O(cached tokens); fine
-            # for hundreds of callers, use a TTL cache (e.g. cachetools) if that grows.
-            self._filters_cache = {
-                k: v for k, v in self._filters_cache.items() if v[0] > now
-            }
-            self._filters_cache[token] = (now + _tags_ttl(token), filters)
-        return filters
+            raise ValueError("The token names neither a user nor an instrument")
+        assert principal.access_token is not None
+        if not await self._opa_allows(
+            principal.access_token.get_secret_value(), target
+        ):
+            raise ValueError(f"Not permitted to write to {target}")
+
+    async def init_node(
+        self,
+        principal: Principal,
+        authn_access_tags: AccessTags | None,
+        authn_scopes: Scopes,
+        access_tags: AccessTags | None = None,
+    ) -> tuple[bool, AccessTags]:
+        _check_principal(principal)
+        target = parse_target(access_tags)
+        await self._may_create(principal, target)
+        return True, normalize_access_tags(target.tags())
+
+    async def modify_node(
+        self,
+        node: BaseAdapter,
+        principal: Principal,
+        authn_access_tags: AccessTags | None,
+        authn_scopes: Scopes,
+        access_tags: AccessTags | None,
+    ) -> tuple[bool, AccessTags]:
+        _check_principal(principal)
+        current = normalize_access_tags(getattr(node, "access_tags", None) or ())
+        if access_tags is None or normalize_access_tags(access_tags) == current:
+            return False, current
+        target = parse_target(access_tags)
+        if target.tags() == current:
+            return False, current
+        # A node is not moved between instruments, sessions or raw and
+        # processed by retagging it.
+        if not await self.is_admin(token_claims(principal)):
+            raise ValueError(
+                f"Only an admin may change a node's access tags from {sorted(current)}"
+            )
+        return True, normalize_access_tags(target.tags())

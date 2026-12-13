@@ -13,11 +13,17 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 description = "Tiled server with Diamond Light Source plugins"
-dependencies = ["tiled[server]>=0.2.18", "scanspec"]
+dependencies = ["tiled[server]>=0.2.24", "scanspec", "httpx"]
 dynamic = ["version"]
 license.file = "LICENSE"
 readme = "README.md"
 requires-python = ">=3.11"
+
+# AccessGrantsFilter (filtering by a join on access_grants) is not in a tiled
+# release yet. Until it is, develop and test against the branch adding it; the
+# runtime image overlays the same commit (see Dockerfile).
+[tool.uv.sources]
+tiled = { git = "https://github.com/ZohebShaikh/tiled", rev = "be33111759721b6a8cdc19e8a499e3d546360eb0" }
 
 [dependency-groups]
 dev = [
