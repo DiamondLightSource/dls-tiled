@@ -26,8 +26,15 @@ tag, saying where the node belongs:
     {"instrument": "i22", "session": "cm12345-1"}
     {"instrument": "i22", "session": "cm12345-1", "kind": "raw"}
 
-and the policy replaces it with the tag above, after checking the caller may
-create a node there.
+or, for a node in a session's raw or processed folder (what blueapi and users
+make), just the session and kind:
+
+    cm12345-1:raw
+    cm12345-1:processed
+
+The policy finds the instrument from the session's folder, <instrument>/
+<session>, which must exist, and replaces the request with the tag above,
+after checking the caller may create a node there.
 """
 
 import json
@@ -42,6 +49,10 @@ INSTRUMENT_SESSION_RE = re.compile(
 # A session as tags name it, e.g. "12345-1"
 BARE_SESSION_RE = re.compile(r"^(?P<number>\d+)-(?P<visit>\d+)$")
 INSTRUMENT_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+# A node in a session's raw or processed folder, e.g. "cm12345-1:raw"
+SESSION_KIND_RE = re.compile(
+    r"^(?P<session>[a-zA-Z]{2}\d+-\d+):(?P<kind>raw|processed)$"
+)
 
 PUBLIC_TAG = "public"
 # Granted (with read:metadata) to every super_admin; no node carries it.
@@ -99,6 +110,31 @@ def bare_session(reference: str) -> str:
     return f"{int(match['number'])}-{int(match['visit'])}"
 
 
+@dataclass(frozen=True)
+class SessionKind:
+    """A request for a node in a session's raw or processed folder, naming the
+    session by its full reference ("cm12345-1") and not the instrument."""
+
+    reference: str
+    kind: Kind
+
+    @property
+    def session(self) -> str:
+        return bare_session(self.reference)
+
+    def target(self, instrument: str) -> Target:
+        return Target(instrument, self.session, self.kind)
+
+
+def parse_request(access_tags) -> Target | SessionKind:
+    """Where the node asking for these access tags belongs: a SessionKind for
+    "<session>:<kind>", otherwise as parse_target."""
+    tags = list(access_tags or ())
+    if len(tags) == 1 and (match := SESSION_KIND_RE.match(tags[0].strip())):
+        return SessionKind(match["session"].lower(), Kind(match["kind"]))
+    return parse_target(tags)
+
+
 def parse_target(access_tags) -> Target:
     """Where the node asking for these access tags belongs.
 
@@ -108,8 +144,8 @@ def parse_target(access_tags) -> Target:
     tags = list(access_tags or ())
     if len(tags) != 1 or not tags[0].lstrip().startswith("{"):
         raise ValueError(
-            "Send one JSON object as the access tags, such as "
-            '{"instrument": "i22", "session": "cm12345-1", "kind": "processed"}; '
+            'Send one access tag, such as "cm12345-1:processed", or a JSON '
+            'object such as {"instrument": "i22", "session": "cm12345-1"}; '
             f"got {sorted(tags)}"
         )
     try:

@@ -25,6 +25,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, HttpUrl, TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.orm import aliased
 from starlette.status import HTTP_401_UNAUTHORIZED
 from tiled.access_control.access_policies import ALL_ACCESS, NO_ACCESS
 from tiled.access_control.access_tags import AccessTagsParser
@@ -37,7 +38,7 @@ from tiled.server.schemas import Principal, PrincipalType
 from tiled.type_aliases import AccessTags, Filters, Scopes
 
 from .grants import writer_principal
-from .tags import SUPER_ADMIN_TAG, Kind, Target, parse_target
+from .tags import SUPER_ADMIN_TAG, Kind, Target, parse_request
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,19 @@ class GrantsParser(AccessTagsParser):
         )
         async with self.engine.connect() as conn:
             return {str(scope) for scope in (await conn.execute(statement)).scalars()}
+
+    async def instruments_of_session(self, reference: str) -> list[str]:
+        """The instruments with a folder for this session (<instrument>/
+        <reference>, directly under the root): one, or none if tiled has not
+        made it."""
+        session, instrument = aliased(orm.Node), aliased(orm.Node)
+        statement = (
+            select(instrument.key)
+            .join(session, session.parent == instrument.id)
+            .where(session.key == reference, instrument.parent == 0)
+        )
+        async with self.engine.connect() as conn:
+            return [str(key) for key in (await conn.execute(statement)).scalars()]
 
     async def any_public(self, tags: Iterable[str]) -> bool:
         tags = list(tags)
@@ -296,6 +310,21 @@ class DiamondAccessPolicy(AccessPolicy):
         ):
             raise ValueError(f"Not permitted to write to {target}")
 
+    async def _target(self, access_tags: AccessTags | None) -> Target:
+        request = parse_request(access_tags)
+        if isinstance(request, Target):
+            return request
+        instruments = await self.access_tags_parser.instruments_of_session(
+            request.reference
+        )
+        if len(instruments) != 1:
+            raise ValueError(
+                f"No instrument has a folder for session {request.reference}"
+                if not instruments
+                else f"Session {request.reference} is in {sorted(instruments)}"
+            )
+        return request.target(instruments[0])
+
     async def init_node(
         self,
         principal: Principal,
@@ -304,7 +333,7 @@ class DiamondAccessPolicy(AccessPolicy):
         access_tags: AccessTags | None = None,
     ) -> tuple[bool, AccessTags]:
         _check_principal(principal)
-        target = parse_target(access_tags)
+        target = await self._target(access_tags)
         await self._may_create(principal, target)
         return True, normalize_access_tags(target.tags())
 
@@ -320,7 +349,7 @@ class DiamondAccessPolicy(AccessPolicy):
         current = normalize_access_tags(getattr(node, "access_tags", None) or ())
         if access_tags is None or normalize_access_tags(access_tags) == current:
             return False, current
-        target = parse_target(access_tags)
+        target = await self._target(access_tags)
         if target.tags() == current:
             return False, current
         # A node is not moved between instruments, sessions or raw and

@@ -91,10 +91,13 @@ Callers, by their (verified) token:
 | instrument writer | `instrument` role, `beamline` claim, no `fedid` | walk to and write under its instrument's `raw` (`read:metadata`, `write:metadata`, `write:data`, `create:node`, `register`); nothing under `processed` |
 | admin | `super_admin` in authz, or a client in `admin_clients` | everything |
 
-A client creating a node sends one JSON object as its access tags, saying where
-it belongs, e.g. `{"instrument": "i22", "session": "cm12345-1", "kind":
-"processed"}`; the policy replaces it with the folder's tag. Tags are changed
-only by admins.
+A client creating a node in a session sends one access tag naming the session
+and kind, e.g. `cm12345-1:raw` (blueapi) or `cm12345-1:processed`. The policy
+finds the instrument from the session's folder (`<instrument>/cm12345-1`, which
+must exist) and replaces the tag with the folder's. The instrument and session
+folders themselves are made (by `sync-sessions` or an admin) with a JSON object
+instead: `{"instrument": "i22"}` or `{"instrument": "i22", "session":
+"cm12345-1"}`. Tags are changed only by admins.
 
 ```yaml
 authentication:

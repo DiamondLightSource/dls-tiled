@@ -292,3 +292,34 @@ async def test_retagging_is_admin_only(catalog, policy):
         True,
         {"raw"},
     )
+
+
+async def test_user_creates_processed_by_session(policy, opa):
+    # The instrument comes from the session's folder, i22/cm12345-1
+    assert await policy.init_node(
+        user("alice"), None, set(), {"cm12345-1:processed"}
+    ) == (True, {"processed"})
+    (sent,) = opa.inputs
+    assert sent["beamline"] == "i22"
+    assert (sent["proposal"], sent["visit"]) == ("12345", 1)
+
+
+async def test_writer_creates_its_raw_by_session(policy, opa):
+    assert await policy.init_node(writer("p46"), None, set(), {"mx67890-1:raw"}) == (
+        True,
+        {"raw"},
+    )
+
+
+@pytest.mark.parametrize(
+    "who,tags",
+    [
+        (user("alice"), "cm12345-1:raw"),  # users don't write raw
+        (writer("p46"), "mx67890-1:processed"),  # writers don't write processed
+        (writer("p46"), "cm12345-1:raw"),  # another instrument's session
+        (writer("p46"), "mx99999-1:raw"),  # no folder for the session
+    ],
+)
+async def test_session_requests_are_checked(policy, opa, who, tags):
+    with pytest.raises(ValueError):
+        await policy.init_node(who, None, set(), {tags})

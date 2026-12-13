@@ -389,7 +389,7 @@ def test_user_sees_only_their_session(migrated):
                 assert response.status_code == 404, new_path(run)
 
 
-def create(client: httpx.Client, path: str, key: str, **blob) -> httpx.Response:
+def create(client: httpx.Client, path: str, key: str, tag: str) -> httpx.Response:
     return client.post(
         f"/metadata/{path}",
         json={
@@ -398,7 +398,7 @@ def create(client: httpx.Client, path: str, key: str, **blob) -> httpx.Response:
             "structure_family": "container",
             "specs": [],
             "data_sources": [],
-            "access_tags": [json.dumps(blob)],
+            "access_tags": [tag],
         },
     )
 
@@ -415,22 +415,11 @@ def test_writer_writes_raw_only(migrated):
     with tiled_client(f"migration-test-{beamline}-writer") as writer:
         listed = writer.get(f"/search/{beamline}/{session}").json()["data"]
         assert {n["id"] for n in listed} == {"raw"}
-        made = create(
-            writer,
-            f"{beamline}/{session}/raw",
-            "scan-1",
-            instrument=beamline,
-            session=session,
-            kind="raw",
-        )
+        # As blueapi does: the session and kind; tiled finds the instrument
+        made = create(writer, f"{beamline}/{session}/raw", "scan-1", f"{session}:raw")
         assert made.status_code == 200, made.text
         refused = create(
-            writer,
-            f"{beamline}/{session}/processed",
-            "mine",
-            instrument=beamline,
-            session=session,
-            kind="processed",
+            writer, f"{beamline}/{session}/processed", "mine", f"{session}:processed"
         )
         assert refused.status_code in (403, 404), refused.text
 
@@ -440,10 +429,9 @@ def test_user_writes_processed_only(migrated):
     beamline, number, visit = sessions[0]
     with tiled_client("migration-test-alice") as alice:
         (session,) = [n["id"] for n in alice.get(f"/search/{beamline}").json()["data"]]
-        blob = {"instrument": beamline, "session": session}
         made = create(
-            alice, f"{beamline}/{session}/processed", "fit", kind="processed", **blob
+            alice, f"{beamline}/{session}/processed", "fit", f"{session}:processed"
         )
         assert made.status_code == 200, made.text
-        refused = create(alice, f"{beamline}/{session}/raw", "fake", kind="raw", **blob)
+        refused = create(alice, f"{beamline}/{session}/raw", "fake", f"{session}:raw")
         assert refused.status_code == 403, refused.text

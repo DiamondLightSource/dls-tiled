@@ -2,7 +2,14 @@ import json
 
 import pytest
 
-from dls_tiled.tags import Kind, Target, bare_session, parse_target
+from dls_tiled.tags import (
+    Kind,
+    SessionKind,
+    Target,
+    bare_session,
+    parse_request,
+    parse_target,
+)
 
 
 def blob(**fields) -> list[str]:
@@ -61,3 +68,30 @@ def test_bare_session():
     assert bare_session("cm12345-1") == "12345-1"
     assert bare_session("MX12345-10") == "12345-10"
     assert bare_session("12345-1") == "12345-1"
+
+
+@pytest.mark.parametrize(
+    "tag,reference,kind",
+    [
+        ("cm12345-1:raw", "cm12345-1", Kind.raw),
+        ("CM12345-1:processed", "cm12345-1", Kind.processed),
+    ],
+)
+def test_parse_session_request(tag, reference, kind):
+    request = parse_request([tag])
+    assert request == SessionKind(reference, kind)
+    assert request.target("i22") == Target("i22", "12345-1", kind)
+    assert request.target("i22").tags() == {str(kind)}
+
+
+@pytest.mark.parametrize(
+    "tag", ["cm12345-1:other", "cm12345-1", "12345-1:raw", "i22:raw", ":raw"]
+)
+def test_parse_bad_session_request(tag):
+    with pytest.raises(ValueError):
+        parse_request([tag])
+
+
+def test_parse_request_still_takes_json():
+    blob = json.dumps({"instrument": "i22", "session": "cm12345-1"})
+    assert parse_request([blob]) == Target("i22", "12345-1")
