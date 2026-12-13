@@ -1003,7 +1003,7 @@ dev = [
 requires-dist = [
     { name = "httpx" },
     { name = "scanspec" },
-    { name = "tiled", extras = ["server"], git = "https://github.com/ZohebShaikh/tiled?rev=be33111759721b6a8cdc19e8a499e3d546360eb0" },
+    { name = "tiled", extras = ["server"], git = "https://github.com/ZohebShaikh/tiled?rev=c607b989d1b621e0cd56a65e6340ce0e9a3e8188" },
 ]
 
 [package.metadata.requires-dev]
@@ -3900,8 +3900,8 @@ wheels = [
 
 [[package]]
 name = "tiled"
-version = "0.10.2.dev788+gbe3311175"
-source = { git = "https://github.com/ZohebShaikh/tiled?rev=be33111759721b6a8cdc19e8a499e3d546360eb0#be33111759721b6a8cdc19e8a499e3d546360eb0" }
+version = "0.10.2.dev789+gc607b989d"
+source = { git = "https://github.com/ZohebShaikh/tiled?rev=c607b989d1b621e0cd56a65e6340ce0e9a3e8188#c607b989d1b621e0cd56a65e6340ce0e9a3e8188" }
 dependencies = [
     { name = "httpx2" },
     { name = "json-merge-patch" },

@@ -166,3 +166,74 @@ async def test_401_fetches_a_new_token_once():
         graph.issued += 1  # the server revoked t1
         assert await service.instruments() == ["i22"]
         assert graph.issued == 3
+
+
+async def test_hydrate_retags_folders_and_skips_bad_instruments(tmp_path):
+    from tiled.access_control.protocols import ApprovedAccessTags
+    from tiled.structures.core import StructureFamily
+
+    from dls_tiled.sessions import Session
+
+    uri = f"sqlite:///{tmp_path}/catalog.db"
+    catalog = from_uri(uri, writable_storage=str(tmp_path), init_if_not_exists=True)
+    await catalog.startup()
+    try:
+        # An instrument folder an earlier policy tagged, which the migration
+        # didn't reach
+        await catalog.create_node(
+            StructureFamily.container,
+            metadata={},
+            key="b21",
+            access_tags=ApprovedAccessTags({"beamline:b21"}),
+        )
+        sessions = {
+            "b21": [Session("b21", "cm1-1", 1, 1)],
+            "B 21!": [Session("B 21!", "cm2-1", 2, 1)],
+        }
+        assert await hydrate(uri, sessions) == {
+            "instruments": 1,
+            "sessions": 1,
+            "folders": 2,
+        }
+        assert (await catalog.lookup_adapter(["b21"])).access_tags == {"b21"}
+        session = await catalog.lookup_adapter(["b21", "cm1-1"])
+        assert session.access_tags == {"1-1"}
+    finally:
+        await catalog.shutdown()
+
+
+def test_naive_start_times_are_utc():
+    from datetime import UTC, datetime
+
+    assert sessions_module._utc("2026-12-10T09:00:00") == datetime(
+        2026, 12, 10, 9, tzinfo=UTC
+    )
+    assert sessions_module._utc("2026-12-10T09:00:00+01:00").utcoffset()
+
+
+def test_tiled_client_credentials_refresh_and_retry():
+    import httpx2
+
+    from dls_tiled.auth import ClientCredentials
+
+    issued = [0]
+
+    def handler(request):
+        if request.url.path == "/token":
+            issued[0] += 1
+            return httpx2.Response(
+                200, json={"access_token": f"t{issued[0]}", "expires_in": 300}
+            )
+        if request.headers["authorization"] != f"Bearer t{issued[0]}":
+            return httpx2.Response(401)
+        return httpx2.Response(200, json={})
+
+    auth = ClientCredentials("https://auth.example/token", "c", "s")
+    transport = httpx2.MockTransport(handler)
+    with httpx2.Client(auth=auth, transport=transport) as client:
+        assert client.get("http://tiled.example/api").status_code == 200
+        assert client.get("http://tiled.example/api").status_code == 200
+        assert issued[0] == 1
+        issued[0] += 1  # revoked: the next request gets a 401, then retries
+        assert client.get("http://tiled.example/api").status_code == 200
+        assert issued[0] == 3

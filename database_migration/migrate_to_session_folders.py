@@ -147,6 +147,8 @@ async def migrate(conn: AsyncConnection) -> dict[str, int]:
     session_moves, merges, folders = [], [], []
     instruments: set[tuple[int, str]] = set()
     proposals: set[int] = set()
+    planned: dict[tuple[int, str], int] = {}  # (instrument, key) -> session folder
+    renames: list[dict] = []
     for bl_id, bl_key, p_id, p_key, s_id, s_key in sessions:
         match = INSTRUMENT_SESSION_RE.match(s_key.lower())
         # Only a session under its own proposal: anything else isn't the
@@ -156,17 +158,27 @@ async def migrate(conn: AsyncConnection) -> dict[str, int]:
             continue
         instruments.add((bl_id, bl_key))
         proposals.add(p_id)
-        existing = await conn.scalar(
+        # Session folders are keyed in lower case, as the policy, hydrate and
+        # blueapi name them: CM12345-1 becomes cm12345-1.
+        key = s_key.lower()
+        existing = planned.get((bl_id, key)) or await conn.scalar(
             text("SELECT id FROM nodes WHERE parent = :parent AND key = :key"),
-            {"parent": bl_id, "key": s_key},
+            {"parent": bl_id, "key": key},
         )
         if existing is None:
             session_moves.append({"node_id": s_id, "new_parent": bl_id})
-            folders.append((s_id, s_key, s_id))
+            if key != s_key:
+                renames.append({"node_id": s_id, "key": key})
+            planned[(bl_id, key)] = s_id
+            folders.append((s_id, key, s_id))
         else:
             merges.append(s_id)
-            folders.append((existing, s_key, s_id))
+            folders.append((existing, key, s_id))
     await move(conn, session_moves)
+    if renames:
+        await conn.execute(
+            text("UPDATE nodes SET key = :key WHERE id = :node_id"), renames
+        )
 
     # Each session's runs go into its raw folder: the old session folder's
     # children (the folder itself, if moved, else merged from).

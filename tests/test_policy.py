@@ -10,6 +10,7 @@ import pytest
 from pydantic import SecretStr
 from tiled.access_control.access_policies import ALL_ACCESS
 from tiled.access_control.protocols import ApprovedAccessTags
+from tiled.access_control.scopes import ALL_SCOPES
 from tiled.catalog import from_uri
 from tiled.server.schemas import Principal, PrincipalType
 from tiled.server.utils import filter_for_access
@@ -323,3 +324,67 @@ async def test_writer_creates_its_raw_by_session(policy, opa):
 async def test_session_requests_are_checked(policy, opa, who, tags):
     with pytest.raises(ValueError):
         await policy.init_node(who, None, set(), {tags})
+
+
+async def test_node_must_go_in_the_folder_its_tag_names(catalog, policy, opa):
+    async def init(who, tags, *path):
+        parent = await catalog.lookup_adapter(list(path))
+        return await policy.init_node(who, None, set(), {tags}, parent=parent)
+
+    alice = user("alice")
+    assert await init(alice, "cm12345-1:processed", "i22", "cm12345-1", "processed")
+    # deeper in the same folder
+    assert await init(
+        alice, "cm12345-1:processed", "i22", "cm12345-1", "processed", "p1"
+    )
+    for path in [
+        ("p46", "mx67890-1", "processed"),  # another session
+        ("i22", "cm12345-1", "raw"),  # the other kind
+        ("i22", "cm12345-1"),  # the session folder itself
+        ("i22",),
+        (),
+    ]:
+        with pytest.raises(ValueError, match="must be created in"):
+            await init(alice, "cm12345-1:processed", *path)
+
+    p46 = writer("p46")
+    assert await init(p46, "mx67890-1:raw", "p46", "mx67890-1", "raw")
+    with pytest.raises(ValueError, match="must be created in"):
+        await init(p46, "mx67890-1:raw", "p46", "mx67890-1", "processed")
+
+    # admins make folders anywhere
+    admin = principal(azp="tiled-sync")
+    parent = await catalog.lookup_adapter(["i22"])
+    blob_tags = blob(instrument="i22", session="cm12345-9")
+    assert await policy.init_node(admin, None, set(), blob_tags, parent=parent)
+
+
+async def test_opa_failure_is_a_refusal(policy, monkeypatch):
+    def down(request):
+        raise httpx.ConnectError("OPA is down", request=request)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        policy_module.httpx,
+        "AsyncClient",
+        lambda *a, **k: real(*a, transport=httpx.MockTransport(down), **k),
+    )
+    with pytest.raises(ValueError, match="Could not check access"):
+        await policy.init_node(user("alice"), None, set(), PROCESSED)
+
+
+async def test_untagged_nodes_are_never_writable(policy):
+    class Untagged:  # e.g. inside a registered HDF5 file
+        pass
+
+    node = Untagged()
+    assert await policy.allowed_scopes(node, user("alice"), None, set()) == {
+        "read:metadata",
+        "read:data",
+    }
+    assert await policy.allowed_scopes(node, writer("p46"), None, set()) == {
+        "read:metadata"
+    }
+    assert await policy.allowed_scopes(node, user("admin"), None, set()) == set(
+        ALL_SCOPES
+    )

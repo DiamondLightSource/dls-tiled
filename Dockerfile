@@ -5,7 +5,7 @@ ARG TILED_VERSION=0.2.24
 # [tool.uv.sources]). Its Python sources replace the release's; the release's
 # built UI and version stay.
 ARG TILED_PATCH_REPO=https://github.com/ZohebShaikh/tiled.git
-ARG TILED_PATCH_REF=be33111759721b6a8cdc19e8a499e3d546360eb0
+ARG TILED_PATCH_REF=c607b989d1b621e0cd56a65e6340ce0e9a3e8188
 
 # The devcontainer should use the developer target and run as root with podman
 # or docker with user namespaces.

@@ -64,6 +64,10 @@ class Kind(StrEnum):
     processed = "processed"
 
 
+# `str in Kind` raises TypeError before Python 3.12
+KIND_NAMES = frozenset(kind.value for kind in Kind)
+
+
 @dataclass(frozen=True)
 class Target:
     """Where in the tree a node belongs: the instrument, and below that
@@ -74,7 +78,7 @@ class Target:
     kind: Kind | None = None
 
     def __post_init__(self):
-        if not INSTRUMENT_RE.match(self.instrument) or self.instrument in Kind:
+        if not INSTRUMENT_RE.match(self.instrument) or self.instrument in KIND_NAMES:
             raise ValueError(f"Invalid instrument {self.instrument!r}")
         if self.session is not None and not BARE_SESSION_RE.match(self.session):
             raise ValueError(f"Invalid session {self.session!r}")

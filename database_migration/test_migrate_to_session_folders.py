@@ -163,9 +163,14 @@ def test_migrates_production_layout(database):
         p=raw,
     )
 
+    # A session folder keyed in upper case: it comes out lower case, where
+    # the policy, hydrate and blueapi look for it.
+    sql(database, "UPDATE nodes SET key = 'CM12345-2' WHERE key = 'cm12345-2'")
+
     out = script("migrate_to_session_folders.py", database)
     assert "Left in place, key already in raw: mx67890-3/clash" in out
     after = tree(database)
+    assert not any("CM12345" in path for path in after)
 
     for key, beamline, session in RUNS[:4]:
         assert after[f"{beamline}/{session}/raw/{key}"] == ["raw"]

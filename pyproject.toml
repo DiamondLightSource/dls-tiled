@@ -23,7 +23,7 @@ requires-python = ">=3.11"
 # release yet. Until it is, develop and test against the branch adding it; the
 # runtime image overlays the same commit (see Dockerfile).
 [tool.uv.sources]
-tiled = { git = "https://github.com/ZohebShaikh/tiled", rev = "be33111759721b6a8cdc19e8a499e3d546360eb0" }
+tiled = { git = "https://github.com/ZohebShaikh/tiled", rev = "c607b989d1b621e0cd56a65e6340ce0e9a3e8188" }
 
 [dependency-groups]
 dev = [

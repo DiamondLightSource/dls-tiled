@@ -256,8 +256,10 @@ grants:
   resources: {}
 
 # A CronJob making the folders of new sessions (dls-tiled sync-sessions) from
-# the graph, through tiled. Its client must be in the policy's admin_clients.
-# env gives GRAPH_CLIENT_SECRET and TILED_API_KEY.
+# the graph, through tiled, with a client-credentials token of clientId: it
+# must be in the policy's admin_clients and have tiled's audience as well as the
+# graph's. env gives GRAPH_CLIENT_SECRET (and TILED_CLIENT_SECRET, if tiled is
+# called with another client: pass --tiled-client-id then).
 syncSessions:
   enabled: false
   schedule: "*/30 * * * *"

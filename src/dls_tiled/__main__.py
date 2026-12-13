@@ -61,12 +61,27 @@ async def _hydrate(args: Namespace) -> None:
 async def _sync_sessions(args: Namespace) -> None:
     from tiled.client import from_uri
 
+    from .auth import ClientCredentials
     from .hydrate import sync_sessions
 
     since = datetime.now(UTC) - timedelta(days=args.days)
     async with _service(args) as service:
         sessions = await service.sessions(args.instruments, since=since)
-    client = from_uri(args.tiled_url, api_key=os.environ.get("TILED_API_KEY"))
+    token_url = args.tiled_token_url or args.token_url
+    client_id = args.tiled_client_id or args.client_id
+    secret = os.environ.get("TILED_CLIENT_SECRET") or os.environ.get(
+        "GRAPH_CLIENT_SECRET"
+    )
+    if not (token_url and client_id and secret):
+        raise SystemExit(
+            "sync-sessions needs a client-credentials token for tiled: "
+            "--tiled-token-url/--tiled-client-id (default: the graph's) and "
+            "TILED_CLIENT_SECRET (default: GRAPH_CLIENT_SECRET); the client "
+            "must be in the policy's admin_clients"
+        )
+    client = from_uri(
+        args.tiled_url, auth=ClientCredentials(token_url, client_id, secret)
+    )
     print(f"Made {sync_sessions(client, sessions)} nodes")
 
 
@@ -93,8 +108,14 @@ def main(args: Sequence[str] | None = None) -> None:
     sync = commands.add_parser(
         "sync-sessions", help="Make recent sessions' folders through tiled"
     )
+    sync.add_argument("tiled_url", help="tiled's URL")
     sync.add_argument(
-        "tiled_url", help="tiled's URL; TILED_API_KEY or a stored login authenticates"
+        "--tiled-token-url", help="OIDC token URL for tiled (default --token-url)"
+    )
+    sync.add_argument(
+        "--tiled-client-id",
+        help="Client id for tiled, one of the policy's admin_clients "
+        "(default --client-id); TILED_CLIENT_SECRET for its secret",
     )
     sync.add_argument("--days", type=int, default=7, help="Sessions starting since")
     _graph_arguments(sync)

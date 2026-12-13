@@ -135,3 +135,18 @@ async def test_compiler_reads_a_local_file(tmp_path):
         assert await compiler.sync(client) is True
         assert await compiler.sync(client) is False
     await compiler.close()
+
+
+def test_a_malformed_session_is_skipped_not_fatal():
+    import copy
+
+    data = copy.deepcopy(DATA)
+    data["sessions"]["99"] = {
+        "beamline": "i22",
+        "proposal_number": None,
+        "visit_number": 1,
+    }
+    data["sessions"]["98"] = {"proposal_number": 1, "visit_number": 1}
+    data["beamlines"]["i22"]["sessions"].append(99)
+    grants = compile_grants(data)
+    assert grants["12345-1"]["alice"] == {"read:metadata", "read:data"}

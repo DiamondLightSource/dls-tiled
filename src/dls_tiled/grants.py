@@ -83,9 +83,17 @@ Grants = dict[str, dict[str, set[str]]]
 
 def compile_grants(data: Mapping[str, Any]) -> Grants:
     """The grants given by the authz data (the "diamond.data" document)."""
-    sessions = {
-        str(id_): session for id_, session in (data.get("sessions") or {}).items()
-    }
+    sessions = {}
+    for id_, session in (data.get("sessions") or {}).items():
+        try:
+            if not isinstance(session.get("beamline"), str):
+                raise ValueError("no beamline")
+            session_name(session)
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            # One bad record must not stop every other grant from updating.
+            logger.warning("Skipping session %s in the authz data: %r", id_, e)
+            continue
+        sessions[str(id_)] = session
     instruments = data.get("beamlines") or {}
     proposals = data.get("proposals") or {}
     roles = data.get("admin") or {}

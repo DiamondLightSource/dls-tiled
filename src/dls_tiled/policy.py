@@ -38,13 +38,14 @@ from tiled.server.schemas import Principal, PrincipalType
 from tiled.type_aliases import AccessTags, Filters, Scopes
 
 from .grants import writer_principal
-from .tags import SUPER_ADMIN_TAG, Kind, Target, parse_request
+from .tags import SUPER_ADMIN_TAG, Kind, Target, bare_session, parse_request
 
 logger = logging.getLogger(__name__)
 
 # How long a principal's super_admin status is reused before the grant tables
 # are asked again.
 ADMIN_TTL = 60  # seconds
+OPA_TIMEOUT = 10  # seconds
 
 
 class _Result(BaseModel):
@@ -181,6 +182,7 @@ class DiamondAccessPolicy(AccessPolicy):
         self.access_tags_parser = GrantsParser()
         # principal name -> (monotonic expiry, is super_admin)
         self._admin_cache: dict[str, tuple[float, bool]] = {}
+        self._opa: httpx.AsyncClient | None = None
 
     # Who is calling
 
@@ -251,8 +253,18 @@ class DiamondAccessPolicy(AccessPolicy):
         _check_principal(principal)
         tags = getattr(node, "access_tags", None)
         claims = token_claims(principal)
-        if tags is None or await self.is_admin(claims):
+        if await self.is_admin(claims):
             return set(ALL_SCOPES)
+        if tags is None:
+            # Not a catalog node, e.g. inside a registered HDF5 file: tiled
+            # got here through a tagged ancestor the caller can read. Never
+            # writable; readable as the caller's grants make tagged data:
+            # users read it, writer service accounts only walk.
+            if self.instrument(claims) is not None:
+                return {"read:metadata"}
+            if self.principal_name(claims) is not None:
+                return set(PUBLIC_SCOPES)
+            return set()
         allowed: set[str] = set()
         if _is_root(node) or await self.access_tags_parser.any_public(tags):
             # The root's tags come from the server config, not the database,
@@ -274,9 +286,15 @@ class DiamondAccessPolicy(AccessPolicy):
             # The rule wants a proposal label; it strips the letters itself.
             _input["proposal"] = str(target.proposal_number)
             _input["visit"] = target.visit
-        async with httpx.AsyncClient() as client:
-            response = await client.post(self._create_node, json={"input": _input})
-        response.raise_for_status()
+        if self._opa is None:
+            self._opa = httpx.AsyncClient(timeout=OPA_TIMEOUT)
+        try:
+            response = await self._opa.post(self._create_node, json={"input": _input})
+            response.raise_for_status()
+        except httpx.HTTPError as e:
+            # Unanswered is refused: a 403 to the caller, not a 500.
+            logger.warning("OPA did not answer for %s: %r", target, e)
+            raise ValueError(f"Could not check access to {target}; try again") from e
         try:
             return bool(TypeAdapter(_Result).validate_json(response.text).result)
         except ValidationError:
@@ -325,16 +343,49 @@ class DiamondAccessPolicy(AccessPolicy):
             )
         return request.target(instruments[0])
 
+    async def _check_place(self, target: Target, parent: BaseAdapter) -> None:
+        """Raise ValueError unless the parent is in the target's folder:
+        <instrument>/<session>/<kind>, or below it. The tag a node gets (raw,
+        processed) is the same in every session, so without this a caller
+        could name a session it may write to and create the node in another.
+        """
+        path_segments = getattr(parent, "path_segments", None)
+        if path_segments is None:
+            raise ValueError("Nodes can only be created in the catalog")
+        segments = list(await path_segments())
+        place = segments[:3]
+        try:
+            session = bare_session(place[1]) if len(place) > 1 else None
+        except ValueError:
+            session = None
+        if (
+            len(place) < 3
+            or place[0] != target.instrument
+            or session != target.session
+            or place[2] != str(target.kind)
+        ):
+            raise ValueError(
+                f"A node for {target.instrument}, session {target.session}, "
+                f"{target.kind} must be created in that session's "
+                f"{target.kind} folder, not in /{'/'.join(segments)}"
+            )
+
     async def init_node(
         self,
         principal: Principal,
         authn_access_tags: AccessTags | None,
         authn_scopes: Scopes,
         access_tags: AccessTags | None = None,
+        parent: BaseAdapter | None = None,
     ) -> tuple[bool, AccessTags]:
+        """parent is the node the new one goes in (tiled gives it; see
+        tiled.access_control.protocols.parent_kwarg). Admins may create
+        anywhere; anyone else only in the folder their tag names."""
         _check_principal(principal)
         target = await self._target(access_tags)
         await self._may_create(principal, target)
+        if parent is not None and not await self.is_admin(token_claims(principal)):
+            await self._check_place(target, parent)
         return True, normalize_access_tags(target.tags())
 
     async def modify_node(

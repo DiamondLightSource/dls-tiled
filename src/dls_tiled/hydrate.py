@@ -7,7 +7,8 @@ not: inserts that lose a race to tiled are skipped).
 sync_sessions: for a cronjob, through the tiled API with an admin service
 account, making only what is missing.
 
-Both are safe to rerun.
+Both are safe to rerun. hydrate also sets the folders' tags to what their
+place in the tree calls for, replacing any left from an earlier policy.
 """
 
 import json
@@ -99,23 +100,32 @@ async def _ensure_children(
                 )
             ).all()
         )
-        # Tag only the nodes that have no tags yet: a node that exists already
-        # keeps what it has.
-        tagged = set(
-            (
-                await connection.execute(
-                    select(node_tags.c.node_id)
-                    .distinct()
-                    .where(node_tags.c.node_id.in_(list(batch_ids.values())))
-                )
-            ).scalars()
-        )
-        rows = [
-            {"node_id": batch_ids[(parent, key)], "tag_id": tag_ids[tag]}
-            for parent, key, _, tags in batch
-            if batch_ids[(parent, key)] not in tagged
-            for tag in tags
-        ]
+        # Each folder gets exactly the tags its place in the tree calls for,
+        # replacing any it has (e.g. an earlier policy's on a folder the
+        # migration didn't reach). Only the folders: what is under them is
+        # the migration's to retag.
+        current: dict[int, set[int]] = {}
+        for node_id, tag_id in await connection.execute(
+            select(node_tags.c.node_id, node_tags.c.tag_id).where(
+                node_tags.c.node_id.in_(list(batch_ids.values()))
+            )
+        ):
+            current.setdefault(node_id, set()).add(tag_id)
+        stale, rows = [], []
+        for parent, key, _, tags in batch:
+            node_id = batch_ids[(parent, key)]
+            wanted = {tag_ids[tag] for tag in tags}
+            have = current.get(node_id, set())
+            if have == wanted:
+                continue
+            if have:
+                stale.append(node_id)
+                logger.info("Retagging %s/%s", parent, key)
+            rows.extend({"node_id": node_id, "tag_id": tag_id} for tag_id in wanted)
+        if stale:
+            await connection.execute(
+                node_tags.delete().where(node_tags.c.node_id.in_(stale))
+            )
         if rows:
             await connection.execute(
                 _insert(connection, node_tags)
@@ -129,7 +139,7 @@ async def hydrate_connection(
     connection: AsyncConnection, sessions: Mapping[str, Iterable[Session]]
 ) -> dict[str, int]:
     "Make the folders for these sessions (by instrument). Returns counts."
-    instruments = sorted(sessions)
+    instruments = sorted(valid_instruments(sessions))
     instrument_ids = await _ensure_children(
         connection,
         [(ROOT_ID, name, {}, Target(name).tags()) for name in instruments],
@@ -161,6 +171,21 @@ async def hydrate_connection(
         "sessions": len(session_rows),
         "folders": len(kind_rows),
     }
+
+
+def valid_instruments(names: Iterable[str]) -> list[str]:
+    """The names that can be instrument folders; the others are logged and
+    left out, so one odd name in the graph doesn't stop every other
+    instrument's folders being made."""
+    valid = []
+    for name in names:
+        try:
+            Target(name)
+        except ValueError:
+            logger.warning("Skipping instrument %r: not a valid folder name", name)
+            continue
+        valid.append(name)
+    return valid
 
 
 def tags_bare(metadata: Mapping) -> str:
@@ -199,7 +224,8 @@ def sync_sessions(client, sessions: Mapping[str, Iterable[Session]]) -> int:
             key=key, metadata=metadata or {}, access_tags=[json.dumps(blob)]
         )
 
-    for name, instrument_sessions in sessions.items():
+    for name in valid_instruments(sessions):
+        instrument_sessions = sessions[name]
         instrument = child(client, name, Target(name))
         for session in instrument_sessions:
             node = child(

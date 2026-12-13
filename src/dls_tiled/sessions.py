@@ -15,7 +15,7 @@ import os
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx
 
@@ -72,6 +72,12 @@ class Session:
             "start_time": self.start_time,
             "end_time": self.end_time,
         }
+
+
+def _utc(timestamp: str) -> datetime:
+    "A graph timestamp, taken as UTC if it has no offset."
+    parsed = datetime.fromisoformat(timestamp)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _session(instrument: str, node: dict) -> Session | None:
@@ -208,8 +214,7 @@ class SessionService:
                 if (session := _session(instrument, edge["node"])) is None:
                     continue
                 if since is not None and (
-                    session.start_time is None
-                    or datetime.fromisoformat(session.start_time) < since
+                    session.start_time is None or _utc(session.start_time) < since
                 ):
                     continue
                 sessions.append(session)

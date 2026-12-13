@@ -138,8 +138,12 @@ dls-tiled hydrate $CATALOG_URI --graph-url $GRAPH --token-url $TOKEN_URL --clien
 dls-tiled sync-sessions $TILED_URL --graph-url $GRAPH --token-url $TOKEN_URL --client-id $ID
 ```
 
-`GRAPH_CLIENT_SECRET`, `BUNDLE_TOKEN` and `TILED_API_KEY` are read from the
-environment. A catalog in the beamline/proposal/session layout is moved into
+`GRAPH_CLIENT_SECRET` and `BUNDLE_TOKEN` are read from the environment.
+`sync-sessions` calls tiled with a client-credentials token of its own client
+(`--tiled-client-id`, `--tiled-token-url` and `TILED_CLIENT_SECRET`, by default
+the graph's), which must be in the policy's `admin_clients` and have tiled's
+audience: the policy knows callers by their token, so an API key won't do.
+Names of instruments or sessions that can't be folders are logged and skipped. A catalog in the beamline/proposal/session layout is moved into
 session folders by `database_migration/migrate_to_session_folders.py` (see its
 README).
 
