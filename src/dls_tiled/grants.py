@@ -36,6 +36,7 @@ import json
 import logging
 import tarfile
 import time
+import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -178,7 +179,13 @@ def data_from_bundle(content: bytes) -> dict[str, Any]:
 
 async def write_grants(engine: AsyncEngine, grants: Grants) -> None:
     await create_access_tags_tables(engine)
-    await update_access_tags_tables(engine, grants, {}, {PUBLIC_TAG})
+    # tiled warns about tags no longer compiled but still on nodes (e.g. the
+    # old policy's, on runs nothing could place); log them.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await update_access_tags_tables(engine, grants, {}, {PUBLIC_TAG})
+    for warning in caught:
+        logger.warning("%s", warning.message)
 
 
 class GrantCompiler:

@@ -1,0 +1,54 @@
+{{- with .Values.syncSessions }}
+{{- if .enabled }}
+# Makes the instrument/session/{raw,processed} folders of new sessions through
+# the tiled API, as a client listed in the policy's admin_clients.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "tiled.fullname" $ }}-sync-sessions
+  labels:
+    {{- include "tiled.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: sync-sessions
+spec:
+  schedule: {{ .schedule | default "*/30 * * * *" | quote }}
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            {{- include "tiled.labels" $ | nindent 12 }}
+            app.kubernetes.io/component: sync-sessions
+        spec:
+          restartPolicy: Never
+          {{- with $.Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: sync-sessions
+              image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag | default $.Chart.AppVersion }}"
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command:
+                - dls-tiled
+                - sync-sessions
+                - {{ required "syncSessions.tiledUrl is required" .tiledUrl | quote }}
+                - --graph-url
+                - {{ required "syncSessions.graphUrl is required" .graphUrl | quote }}
+                - --days
+                - {{ .days | default 7 | quote }}
+                {{- with .tokenUrl }}
+                - --token-url
+                - {{ . | quote }}
+                {{- end }}
+                {{- with .clientId }}
+                - --client-id
+                - {{ . | quote }}
+                {{- end }}
+              {{- with .env }}
+              env:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+{{- end }}
+{{- end }}

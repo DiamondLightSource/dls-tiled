@@ -64,41 +64,81 @@ Ported from Hiran Wijesinghe's [visr-tiled](https://github.com/hyperrealist/visr
 
 ## DLS access policy
 
-`dls_tiled.policy:DiamondOpenPolicyAgentAuthorizationPolicy` is a tiled access
-policy that delegates every decision to an [Open Policy Agent](https://www.openpolicyagent.org/)
-server. Each request sends OPA the user's access token and the token audience,
-plus the node's proposal, visit and beamline (from a `{"proposal", "visit",
-"beamline"}` JSON tag in the node's `access_blob`) or its session number (from
-an integer tag). Reading, creating and modifying nodes need a user principal;
-anonymous requests and service principals get a 401.
+`dls_tiled.policy:DiamondAccessPolicy` reads what a caller may see and do from
+tiled's own access grant tables (`access_tags`, `access_tags_principals`,
+`access_grants`), which `dls-tiled grants` fills from the authz data. Listing
+is filtered in SQL with an `AccessGrantsFilter` (a join on `access_grants`),
+and a node's scopes are those granted on its tags. Open Policy Agent is asked
+only when a node is created, whether the caller may write in that session.
 
-- reading: OPA returns the tags the user may see (`allowed_tags_endpoint`);
-  `["*"]` means everything.
-- creating a node: OPA returns the tag to store in the new node's `access_blob`
-  (`create_node_endpoint`).
-- changing a node's `access_blob`: OPA returns a yes/no (`modify_node_endpoint`).
-- scopes on a node: OPA returns the allowed scopes (`scopes_endpoint`).
+The tree and its tags (`dls_tiled.tags`):
 
-Every argument, with the defaults for the optional ones:
+| Folder | Tag |
+|---|---|
+| `<instrument>` e.g. `i22` | `i22` |
+| `<instrument>/<session>` e.g. `i22/cm12345-1` | `12345-1` |
+| `.../raw/...` | `raw` |
+| `.../processed/...` | `processed` |
+
+tiled checks access at every level of a path, so a grant on `raw` reaches only
+the raw folders of sessions the caller can reach.
+
+Callers, by their (verified) token:
+
+| Caller | Token | May |
+|---|---|---|
+| user | has `fedid` | read their sessions; create and write under `processed` |
+| instrument writer | `instrument` role, `beamline` claim, no `fedid` | walk to and write under its instrument's `raw` (`read:metadata`, `write:metadata`, `write:data`, `create:node`, `register`); nothing under `processed` |
+| admin | `super_admin` in authz, or a client in `admin_clients` | everything |
+
+A client creating a node sends one JSON object as its access tags, saying where
+it belongs, e.g. `{"instrument": "i22", "session": "cm12345-1", "kind":
+"processed"}`; the policy replaces it with the folder's tag. Tags are changed
+only by admins.
 
 ```yaml
+authentication:
+  providers:
+    - provider: keycloak_oidc
+      authenticator: tiled.authenticators:ProxiedOIDCAuthenticator
+      args:
+        audience: tiled-staging          # or tiled-testing
+        client_id: tiled-ui-staging
+        device_flow_client_id: tiled-cli-staging
+        well_known_uri: https://authn.diamond.ac.uk/realms/master/.well-known/openid-configuration
+        # Keycloak tokens have no "scp" claim, so every token gets all of
+        # these; the policy decides per node.
+        scopes_map:
+          read: ["read:metadata", "read:data"]
+          write: ["write:metadata", "write:data", "create:node", "register"]
 access_control:
-  access_policy: dls_tiled.policy:DiamondOpenPolicyAgentAuthorizationPolicy
+  access_policy: dls_tiled.policy:DiamondAccessPolicy
   args:
     authorization_provider: http://opa:8181/v1/data/  # OPA data API base URL
-    token_audience: account                           # sent to OPA as "audience"
-    create_node_endpoint: tiled/user_session
-    allowed_tags_endpoint: tiled/user_sessions
-    scopes_endpoint: tiled/scopes
-    modify_node_endpoint: tiled/modify_session
-    empty_access_blob_public: true  # allow creates with access_blob: null without asking OPA
-    provider: null
+    token_audience: tiled-staging                     # OPA verifies tokens for it
+    create_node_endpoint: tiled/user_session          # default
+    instrument_role: instrument                       # default
+    instrument_claim: beamline                        # default
+    admin_clients: [tiled-sync-sessions]              # e.g. the cronjob's client
 ```
 
-The endpoints are appended to `authorization_provider` as they are, so it needs
-a trailing `/`.
+### Grants, folders and migration
 
-Ported from Zoheb Shaikh's [diamond-tiled](https://github.com/DiamondLightSource/diamond-tiled).
+```bash
+# Keep the grants in step with the authz bundle (one process; polls every 10 min)
+dls-tiled grants $CATALOG_URI --bundle-url $BUNDLE_URL
+
+# First use: every instrument/session/{raw,processed} folder, from the graph
+dls-tiled hydrate $CATALOG_URI --graph-url $GRAPH --token-url $TOKEN_URL --client-id $ID
+
+# Cronjob: folders of sessions starting in the last week, through tiled
+dls-tiled sync-sessions $TILED_URL --graph-url $GRAPH --token-url $TOKEN_URL --client-id $ID
+```
+
+`GRAPH_CLIENT_SECRET`, `BUNDLE_TOKEN` and `TILED_API_KEY` are read from the
+environment. A catalog in the beamline/proposal/session layout is moved into
+session folders by `database_migration/migrate_to_session_folders.py` (see its
+README).
 
 ## Helm chart
 
@@ -166,4 +206,8 @@ args: [tiled, serve, config, --host, 0.0.0.0, --port, "8000", --scalable,
 ## Tiled version
 
 `TILED_VERSION` at the top of the `Dockerfile` selects the upstream release.
-The image build fails if installing the plugins would change that version.
+Until `AccessGrantsFilter` and batched access tag syncs are released, the
+Python sources of `TILED_PATCH_REF` (a commit of the branch adding them, the
+same one `pyproject.toml`'s `[tool.uv.sources]` pins) are copied over the
+release's; its built UI and version stay. The image build fails if the
+version changed or the overlay is missing.

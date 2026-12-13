@@ -165,6 +165,41 @@ The dry run only works if the database is already at tiled schema revision
 first. Running the migration twice is safe: the second run moves and retags
 nothing.
 
+## 4. Move runs into session folders (tiled 0.2.24)
+
+Production is in the beamline/proposal/session layout of step 3.
+`migrate_to_session_folders.py` upgrades the tiled schema (0.2.18 to head,
+which moves access tags out of `access_blob` into tables), then moves every
+`<beamline>/<proposal>/<session>/<run>` to `<instrument>/<session>/raw/<run>`,
+adds the session's `processed` folder, retags as dls_tiled.tags describes and
+deletes the emptied proposal folders. It is one transaction.
+
+Stop tiled first, back up (step 2), then with the port forwarded as in step 3:
+
+```bash
+# Upgrade the schema, then migrate
+uv run --script migrate_to_session_folders.py $URI
+
+# Preview (needs the schema at head already): migrates, prints, rolls back
+uv run --script migrate_to_session_folders.py $URI --dry-run
+```
+
+Then, before starting dls-tiled with `DiamondAccessPolicy`:
+
+```bash
+dls-tiled grants $URI --bundle-url $BUNDLE_URL --once
+dls-tiled hydrate $URI --graph-url $GRAPH --token-url $TOKEN_URL --client-id $ID
+```
+
+`hydrate` can also run first: a session folder it made is merged into (a run
+whose key is already in its `raw` is left in place and listed). Runs at the
+root that step 3 could not place are not touched; they keep their old tags,
+which the grants no longer grant, so only admins see them.
+
+`test_migrate_to_session_folders.py` runs this on a catalog built the way
+production was (needs `MIGRATION_TEST_POSTGRES`); `test_integration.py` runs
+both steps and then the whole stack.
+
 ## Restore from the backup (as postgres)
 
 With the `postgres` password in `PGPASSWORD`:

@@ -23,12 +23,14 @@ config:
   # endpoint:
   # routers:
   #   - dls_tiled.visr:visr_router
-  # Opt in to the DLS access policy (OPA-backed; see the README for every argument):
+  # Opt in to the DLS access policy (grants in the catalog database, kept up to
+  # date by `grants` below; see the README for every argument):
   # access_control:
-  #   access_policy: dls_tiled.policy:DiamondOpenPolicyAgentAuthorizationPolicy
+  #   access_policy: dls_tiled.policy:DiamondAccessPolicy
   #   args:
   #     authorization_provider: http://opa:8181/v1/data/
-  #     token_audience: account
+  #     token_audience: tiled-staging
+  #     admin_clients: [tiled-sync-sessions]
   authentication:
     allow_anonymous_access: false
   # Envoy sends /.../<beamline>/... to that beamline's pod, unchanged, so the
@@ -237,3 +239,31 @@ extraEnvVars:
       name: tiled-secrets
       key: TILED_SINGLE_USER_API_KEY
       optional: true
+
+# The grant compiler (dls-tiled grants), for dls_tiled.policy:DiamondAccessPolicy.
+# One replica that polls the authz bundle and rewrites tiled's access grants
+# when it changes. env must give CATALOG_URI (the catalog database), e.g.
+#   env:
+#     - name: CATALOG_URI
+#       valueFrom: {secretKeyRef: {name: tiled-secrets, key: catalog-uri}}
+#     - name: BUNDLE_TOKEN        # if the bundle needs a bearer token
+#       valueFrom: {secretKeyRef: {name: tiled-secrets, key: bundle-token}}
+grants:
+  enabled: false
+  bundleUrl: ""
+  interval: 600
+  env: []
+  resources: {}
+
+# A CronJob making the folders of new sessions (dls-tiled sync-sessions) from
+# the graph, through tiled. Its client must be in the policy's admin_clients.
+# env gives GRAPH_CLIENT_SECRET and TILED_API_KEY.
+syncSessions:
+  enabled: false
+  schedule: "*/30 * * * *"
+  tiledUrl: ""
+  graphUrl: ""
+  tokenUrl: ""
+  clientId: ""
+  days: 7
+  env: []

@@ -1,0 +1,49 @@
+{{- with .Values.grants }}
+{{- if .enabled }}
+# The grant compiler: keeps tiled's access grants in step with the authz
+# bundle. One replica, never scaled: every replica would rewrite the grants.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tiled.fullname" $ }}-grants
+  labels:
+    {{- include "tiled.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: grants
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "tiled.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: grants
+  template:
+    metadata:
+      labels:
+        {{- include "tiled.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: grants
+    spec:
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: grants
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag | default $.Chart.AppVersion }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command:
+            - dls-tiled
+            - grants
+            - $(CATALOG_URI)
+            - --bundle-url
+            - {{ required "grants.bundleUrl is required" .bundleUrl | quote }}
+            - --interval
+            - {{ .interval | default 600 | quote }}
+          env:
+            {{- toYaml (required "grants.env is required, with CATALOG_URI" .env) | nindent 12 }}
+          {{- with .resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}
+{{- end }}
