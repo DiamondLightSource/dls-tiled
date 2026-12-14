@@ -22,47 +22,32 @@ from typing import NamedTuple
 
 import anyio.to_thread
 import numpy
-from fastapi import APIRouter, Depends, HTTPException, Request, Security
-from scanspec.core import stack2dimension
-from scanspec.specs import Spec
+from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.status import (
-    HTTP_400_BAD_REQUEST,
     HTTP_404_NOT_FOUND,
     HTTP_422_UNPROCESSABLE_CONTENT,
     HTTP_503_SERVICE_UNAVAILABLE,
 )
 from tiled.adapters.utils import ShapeMismatchError
-from tiled.server.authentication import (  # type: ignore
-    check_scopes,
-    get_current_access_tags,
-    get_current_principal,
-    get_current_scopes,
-    get_session_state,
-)
 from tiled.server.core import NoEntry
-from tiled.server.dependencies import get_entry, get_root_tree  # type: ignore
-from tiled.server.schemas import Principal
-from tiled.type_aliases import AccessTags, Scopes
 
-from dls_tiled import live, rendering
+from dls_tiled import api, bluesky, rendering
 
 logger = logging.getLogger(__name__)
 
-NOT_READY_RETRIES = live.env_count("DLS_TILED_TOMOGRAPHY_NOT_READY_RETRIES", 3)
+NOT_READY_RETRIES = api.env_count("DLS_TILED_TOMOGRAPHY_NOT_READY_RETRIES", 3)
 NOT_READY_RETRY_DELAY = float(
     os.getenv("DLS_TILED_TOMOGRAPHY_NOT_READY_RETRY_DELAY", "0.2")
 )
-CROSS_CHANNEL_RETRIES = live.env_count("DLS_TILED_TOMOGRAPHY_CROSS_CHANNEL_RETRIES", 5)
+CROSS_CHANNEL_RETRIES = api.env_count("DLS_TILED_TOMOGRAPHY_CROSS_CHANNEL_RETRIES", 5)
 CROSS_CHANNEL_RETRY_DELAY = float(
     os.getenv("DLS_TILED_TOMOGRAPHY_CROSS_CHANNEL_RETRY_DELAY", "0.1")
 )
 CACHE_SECONDS = float(os.getenv("DLS_TILED_TOMOGRAPHY_CACHE_SECONDS", "0.5"))
 # Mean frames kept; a full Alvium frame as float32 is ~20 MB.
-CALIBRATION_CACHE_SIZE = live.env_count(
-    "DLS_TILED_TOMOGRAPHY_CALIBRATION_CACHE_SIZE", 8
-)
+CALIBRATION_CACHE_SIZE = api.env_count("DLS_TILED_TOMOGRAPHY_CALIBRATION_CACHE_SIZE", 8)
 # Raw sinogram rows kept (one per run and detector row); 1440 x 2500 uint16 ~7 MB.
-SINOGRAM_CACHE_SIZE = live.env_count("DLS_TILED_TOMOGRAPHY_SINOGRAM_CACHE_SIZE", 16)
+SINOGRAM_CACHE_SIZE = api.env_count("DLS_TILED_TOMOGRAPHY_SINOGRAM_CACHE_SIZE", 16)
 # Largest ``size``: JSON costs far more per pixel than PNG.
 MAX_SIZE = {"json": 1024, "png": 4096}
 
@@ -70,64 +55,7 @@ CALIBRATION_UID_KEYS = {"dark": "darks_uid", "flat": "flats_uid"}
 
 tomography_router = APIRouter(prefix="/tomography")
 
-_results = live.SharedResults()
-
-
-def _bad_request(detail: str) -> HTTPException:
-    return HTTPException(status_code=HTTP_400_BAD_REQUEST, detail=detail)
-
-
-def _unprocessable(detail: str) -> HTTPException:
-    return HTTPException(status_code=HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
-
-
-def _segments(path: str) -> tuple[str, ...]:
-    return tuple(s for s in path.strip("/").split("/") if s)
-
-
-def _label(path: tuple[str, ...]) -> str:
-    return "/".join(path)
-
-
-@dataclass
-class Access:
-    """Looks nodes up as the requesting user, through Tiled's access policy."""
-
-    request: Request
-    principal: Principal | None
-    access_tags: AccessTags | None
-    scopes: Scopes
-    root_tree: object
-    session_state: dict
-
-    async def entry(self, path: tuple[str, ...]):
-        """The node at ``path``; 404 if the user can't see it (403 if they can
-        see it but lack ``read:data``)."""
-        return await get_entry(
-            _label(path),
-            ["read:data"],
-            self.principal,
-            self.access_tags,
-            self.scopes,
-            self.root_tree,
-            self.session_state,
-            self.request.state.metrics,
-            None,
-            getattr(self.request.app.state, "access_policy", None),
-        )
-
-
-def _access(
-    request: Request,
-    principal: Principal | None = Depends(get_current_principal),  # type: ignore  # noqa: B008
-    root_tree=Depends(get_root_tree),  # type: ignore  # noqa: B008
-    session_state: dict = Depends(get_session_state),  # type: ignore  # noqa: B008
-    authn_access_tags: AccessTags | None = Depends(get_current_access_tags),  # type: ignore  # noqa: B008
-    authn_scopes: Scopes = Depends(get_current_scopes),  # type: ignore  # noqa: B008
-) -> Access:
-    return Access(
-        request, principal, authn_access_tags, authn_scopes, root_tree, session_state
-    )
+_results = api.SharedResults()
 
 
 class Run(NamedTuple):
@@ -140,13 +68,13 @@ class Run(NamedTuple):
 
     @property
     def label(self) -> str:
-        return _label(self.path)
+        return api.label(self.path)
 
     @property
     def image_data_key(self) -> str:
         key = self.start.get("image_data_key")
         if not isinstance(key, str):
-            raise _unprocessable(f"Run '{self.label}' has no 'image_data_key'")
+            raise api.unprocessable(f"Run '{self.label}' has no 'image_data_key'")
         return key
 
     async def lookup(self, *segments: str):
@@ -154,10 +82,10 @@ class Run(NamedTuple):
 
     async def read(self, *segments: str, slice: tuple | None = None):
         """An array under the run (or a slice of it), 503 while being written."""
-        label = _label((*self.path, *segments))
+        label = api.label((*self.path, *segments))
         adapter = await self.lookup(*segments)
         try:
-            values = await live.read_leaf(
+            values = await bluesky.read_leaf(
                 adapter,
                 label,
                 retries=NOT_READY_RETRIES,
@@ -166,7 +94,9 @@ class Run(NamedTuple):
             )
         except ShapeMismatchError as e:
             # the file stopped short of the catalog: an aborted write
-            raise _unprocessable(f"'{label}' is shorter than recorded: {e}") from None
+            raise api.unprocessable(
+                f"'{label}' is shorter than recorded: {e}"
+            ) from None
         return numpy.asarray(values)
 
     async def shape(self, *segments: str) -> tuple[int, ...] | None:
@@ -177,7 +107,7 @@ class Run(NamedTuple):
             return None
 
 
-async def _run(access: Access, path: tuple[str, ...]) -> Run | None:
+async def _run(access: api.Access, path: tuple[str, ...]) -> Run | None:
     """The run at ``path``, or None if there is none (or the user can't see it)."""
     try:
         node = await access.entry(path)
@@ -192,14 +122,12 @@ async def _run(access: Access, path: tuple[str, ...]) -> Run | None:
     return Run(path, node, start, metadata.get("stop") or None)
 
 
-async def _projections_run(access: Access, path: tuple[str, ...]) -> Run:
+async def _projections_run(access: api.Access, path: tuple[str, ...]) -> Run:
     run = await _run(access, path) if path else None
     if run is None:
-        raise HTTPException(
-            status_code=HTTP_404_NOT_FOUND, detail=f"No run at '{_label(path)}'"
-        )
+        raise api.not_found(f"No run at '{api.label(path)}'")
     if run.start.get("image_type") != "projection":
-        raise _unprocessable(
+        raise api.unprocessable(
             f"Run '{run.label}' is not a tomography projections run "
             f"(image_type {run.start.get('image_type')!r})"
         )
@@ -224,12 +152,12 @@ async def _frames(run: Run) -> Frames:
     if shape is None:
         # nothing written yet; a run that has stopped never will be
         if run.stop is not None:
-            raise _unprocessable(
+            raise api.unprocessable(
                 f"Run '{run.label}' has no '{run.image_data_key}' frames"
             )
         return Frames(0, ())
     if len(shape) < 3 or any(d != 1 for d in shape[1:-2]):
-        raise _unprocessable(
+        raise api.unprocessable(
             f"'{run.image_data_key}' of run '{run.label}' has shape {list(shape)}, "
             "not one 2-D frame per point"
         )
@@ -239,8 +167,7 @@ async def _frames(run: Run) -> Frames:
 @functools.lru_cache(maxsize=32)
 def _spec_angles(spec_json: str) -> numpy.ndarray:
     """The setpoint angles of a projections spec (one axis)."""
-    spec = Spec.deserialize(json.loads(spec_json))
-    by_axis = stack2dimension(spec.calculate()).midpoints
+    by_axis = bluesky.spec_midpoints(json.loads(spec_json))
     return numpy.asarray(next(iter(by_axis.values())), dtype=float)
 
 
@@ -326,7 +253,7 @@ async def _angles_for(run: Run, n: int) -> Angles:
         got = n if angles.recorded is None else min(n, len(angles.recorded))
         return angles, {"frames": n, "angles": got}
 
-    angles, _, _ = await live.reconcile_lengths(
+    angles, _, _ = await bluesky.reconcile_lengths(
         fetch,
         await fetch(),
         run.label,
@@ -366,7 +293,7 @@ class Calibration(NamedTuple):
 
 
 async def _calibration(
-    access: Access,
+    access: api.Access,
     projections: Run,
     kind: str,
     frame_shape: tuple,
@@ -377,41 +304,41 @@ async def _calibration(
     uid_key = CALIBRATION_UID_KEYS[kind]
     uid = projections.start.get(uid_key)
     if not isinstance(uid, str) or not uid:
-        raise _unprocessable(
+        raise api.unprocessable(
             f"Projections run '{projections.label}' has no '{uid_key}', so it "
             f"can't be {kind}-corrected"
         )
     run = await _run(access, (*projections.path[:-1], uid))
     if run is None:
-        raise _unprocessable(
+        raise api.unprocessable(
             f"The {kind}s run '{uid}' named by projections run "
             f"'{projections.label}' was not found"
         )
     if run.start.get("image_type") != kind:
-        raise _unprocessable(
+        raise api.unprocessable(
             f"Run '{run.label}', the {uid_key} of '{projections.label}', has "
             f"image_type {run.start.get('image_type')!r}, not {kind!r}"
         )
     frames = await _frames(run)
     if frames.n == 0:
         # _frames has already refused a finished run without frames
-        raise live.not_ready(f"The {kind}s run '{run.label}' has no frames yet")
+        raise api.not_ready(f"The {kind}s run '{run.label}' has no frames yet")
     if frame_shape and frames.shape != frame_shape:
-        raise _unprocessable(
+        raise api.unprocessable(
             f"The {kind}s of '{run.label}' are {list(frames.shape)}, but the "
             f"projections of '{projections.label}' are {list(frame_shape)}"
         )
     run_exposure = await _exposure(run)
     for checked, value in ((projections, exposure), (run, run_exposure)):
         if value is None:
-            raise _unprocessable(
+            raise api.unprocessable(
                 f"Run '{checked.label}' records no {checked.image_data_key} "
                 "acquire_time in its primary stream's configuration, so the "
                 f"{kind}s' exposure can't be checked against the projections"
             )
     assert exposure is not None and run_exposure is not None
     if not math.isclose(exposure, run_exposure, rel_tol=1e-6):
-        raise _unprocessable(
+        raise api.unprocessable(
             f"The {kind}s of '{run.label}' were exposed for {run_exposure} s, "
             f"but the projections of '{projections.label}' for {exposure} s"
         )
@@ -419,7 +346,7 @@ async def _calibration(
 
 
 async def _calibrations(
-    access: Access, run: Run, frames: Frames, exposure: float | None
+    access: api.Access, run: Run, frames: Frames, exposure: float | None
 ) -> list[Calibration]:
     """The run's darks and flats, in that order."""
     return [
@@ -536,11 +463,11 @@ def _factor(length: int, size: int) -> int:
 
 def _check_view(format: str, size: int, vmin, vmax) -> None:
     if format not in MAX_SIZE:
-        raise _bad_request("format must be json or png")
+        raise api.bad_request("format must be json or png")
     if not 1 <= size <= MAX_SIZE[format]:
-        raise _bad_request(f"size must be 1..{MAX_SIZE[format]} for {format}")
+        raise api.bad_request(f"size must be 1..{MAX_SIZE[format]} for {format}")
     if any(v is not None and not math.isfinite(v) for v in (vmin, vmax)):
-        raise _bad_request("vmin and vmax must be finite")
+        raise api.bad_request("vmin and vmax must be finite")
 
 
 def _rows(image: numpy.ndarray) -> list[list[float | None]]:
@@ -555,14 +482,14 @@ def _finite_list(values) -> list[float | None]:
 async def _respond(request: Request, key: tuple, compute):
     """Share ``compute()`` (returning ``(payload, media)``) and answer with an
     ETag. The key leaves out who is asking, so access must already have been
-    checked (``Access.entry``)."""
+    checked (``api.Access.entry``)."""
 
     async def tagged():
         payload, media = await compute()
-        return payload, media, live.etag(payload)
+        return payload, media, api.etag(payload)
 
     payload, media, tag = await _results.get(key, tagged, CACHE_SECONDS)
-    return live.conditional(request, payload, media, tag)
+    return api.conditional(request, payload, media, tag)
 
 
 def _key(name: str, request: Request, run: Run, frames: Frames) -> tuple:
@@ -581,8 +508,8 @@ def _key(name: str, request: Request, run: Run, frames: Frames) -> tuple:
 async def summary(  # type: ignore
     path: str,
     request: Request,
-    access: Access = Depends(_access),  # noqa: B008
-    _=Security(check_scopes, scopes=["read:data"]),  # noqa: B008
+    access: api.Access = Depends(api.access),  # noqa: B008
+    _=api.READ_DATA,
 ):
     """A projections run's progress and calibration.
 
@@ -593,7 +520,7 @@ async def summary(  # type: ignore
     ``calibration`` describes the darks and flats, or is ``null`` with
     ``calibration_error`` saying why they can't be used.
     """
-    run = await _projections_run(access, _segments(path))
+    run = await _projections_run(access, api.segments(path))
     frames = await _frames(run)
 
     async def compute():
@@ -634,7 +561,7 @@ async def summary(  # type: ignore
             "calibration": calibration,
             "calibration_error": error,
         }
-        return live.encode_json(output), "application/json"
+        return api.encode_json(output), "application/json"
 
     return await _respond(request, _key("summary", request, run, frames), compute)
 
@@ -655,8 +582,8 @@ async def projection(  # type: ignore
     format: str = "json",
     vmin: float | None = None,
     vmax: float | None = None,
-    access: Access = Depends(_access),  # noqa: B008
-    _=Security(check_scopes, scopes=["read:data"]),  # noqa: B008
+    access: api.Access = Depends(api.access),  # noqa: B008
+    _=api.READ_DATA,
 ):
     """One projection, flat- and dark-corrected: ``(P - D) / (F - D)`` with D and
     F the mean dark and flat frames.
@@ -671,12 +598,12 @@ async def projection(  # type: ignore
     """
     _check_view(format, size, vmin, vmax)
     if index is not None and angle is not None:
-        raise _bad_request("give index or angle, not both")
+        raise api.bad_request("give index or angle, not both")
     if index is not None and index < 0:
-        raise _bad_request("index must be >= 0")
+        raise api.bad_request("index must be >= 0")
     if angle is not None and not math.isfinite(angle):
-        raise _bad_request("angle must be finite")
-    run = await _projections_run(access, _segments(path))
+        raise api.bad_request("angle must be finite")
+    run = await _projections_run(access, api.segments(path))
     frames = await _frames(run)
 
     async def compute():
@@ -685,28 +612,25 @@ async def projection(  # type: ignore
         )
         expected = _expected(run)
         if frames.n == 0:
-            raise live.not_ready(f"Run '{run.label}' has no projections yet")
+            raise api.not_ready(f"Run '{run.label}' has no projections yet")
         found = await _angles(run)
         angles, _ = found.per_frame(frames.n)
         if angle is not None:
             if not numpy.isfinite(angles).any():
                 if run.stop is not None:
-                    raise _unprocessable(f"Run '{run.label}' has no angles")
-                raise live.not_ready(f"Run '{run.label}' has no angles yet")
+                    raise api.unprocessable(f"Run '{run.label}' has no angles")
+                raise api.not_ready(f"Run '{run.label}' has no angles yet")
             chosen = _nearest(angles, angle)
         elif index is None:
             chosen = frames.n - 1
         elif index < frames.n:
             chosen = index
         elif run.stop is None and (expected is None or index < expected):
-            raise live.not_ready(
+            raise api.not_ready(
                 f"Projection {index} of '{run.label}' hasn't been taken yet"
             )
         else:
-            raise HTTPException(
-                status_code=HTTP_404_NOT_FOUND,
-                detail=f"Run '{run.label}' has {frames.n} projections",
-            )
+            raise api.not_found(f"Run '{run.label}' has {frames.n} projections")
         raw = await run.read("primary", run.image_data_key, slice=frames.at(chosen))
         dark = await _mean_frame(dark_run)
         flat = await _mean_frame(flat_run)
@@ -732,7 +656,7 @@ async def projection(  # type: ignore
                 "binning": factor,
                 "image": _rows(image),
             }
-            return live.encode_json(output), "application/json"
+            return api.encode_json(output), "application/json"
 
         return await anyio.to_thread.run_sync(produce)
 
@@ -748,8 +672,8 @@ async def sinogram(  # type: ignore
     format: str = "json",
     vmin: float | None = None,
     vmax: float | None = None,
-    access: Access = Depends(_access),  # noqa: B008
-    _=Security(check_scopes, scopes=["read:data"]),  # noqa: B008
+    access: api.Access = Depends(api.access),  # noqa: B008
+    _=api.READ_DATA,
 ):
     """The flat- and dark-corrected sinogram of detector ``row`` (default: the
     middle one): one row per projection received so far, one column per
@@ -765,7 +689,7 @@ async def sinogram(  # type: ignore
     image (rows are projections) scaled as for ``/projection``.
     """
     _check_view(format, size, vmin, vmax)
-    run = await _projections_run(access, _segments(path))
+    run = await _projections_run(access, api.segments(path))
     frames = await _frames(run)
 
     async def compute():
@@ -773,11 +697,11 @@ async def sinogram(  # type: ignore
             access, run, frames, await _exposure(run)
         )
         if frames.n == 0:
-            raise live.not_ready(f"Run '{run.label}' has no projections yet")
+            raise api.not_ready(f"Run '{run.label}' has no projections yet")
         height, width = frames.shape
         chosen = height // 2 if row is None else row
         if not 0 <= chosen < height:
-            raise _bad_request(f"row must be 0..{height - 1}")
+            raise api.bad_request(f"row must be 0..{height - 1}")
         raw = await _raw_sinogram(run, frames, chosen)
         angles = await _angles_for(run, frames.n)
         per_frame, angle_source = angles.per_frame(frames.n)
@@ -804,7 +728,7 @@ async def sinogram(  # type: ignore
                 "row_binning": row_factor,
                 "sinogram": _rows(image),
             }
-            return live.encode_json(output), "application/json"
+            return api.encode_json(output), "application/json"
 
         return await anyio.to_thread.run_sync(produce)
 
@@ -821,12 +745,12 @@ async def sinogram(  # type: ignore
 # async def reconstruct(  # type: ignore
 #     path: str,
 #     request: Request,
-#     access: Access = Depends(_access),  # noqa: B008
-#     _=Security(check_scopes, scopes=["read:data"]),  # noqa: B008  # scope TBD
+#     access: api.Access = Depends(api.access),  # noqa: B008
+#     _=api.READ_DATA,  # scope TBD
 # ):
 #     """Submit the reconstruction of a finished projections run, once: a repeat
 #     call returns the existing submission."""
-#     run = await _projections_run(access, _segments(path))
+#     run = await _projections_run(access, api.segments(path))
 #     if run.stop is None:
 #         raise HTTPException(status_code=409, detail=f"'{run.label}' is running")
 #     frames = await _frames(run)
@@ -838,7 +762,7 @@ async def sinogram(  # type: ignore
 #     group = run.start.get("tomography_group")
 #     for calibration in (darks, flats):
 #         if calibration.run.start.get("tomography_group") != group:
-#             raise _unprocessable(
+#             raise api.unprocessable(
 #                 f"'{calibration.run.label}' isn't in the tomography_group "
 #                 f"{group!r} of '{run.label}'"
 #             )

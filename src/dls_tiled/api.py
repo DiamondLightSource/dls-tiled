@@ -1,30 +1,39 @@
-"""Helpers shared by the plugins for serving runs while they are being written.
+"""Request handling shared by the plugin routers.
 
-- ``read_leaf``: read an array node, retrying a file that is behind the catalog,
-  then answering 503 with ``Retry-After``.
-- ``reconcile_lengths``: wait for channels fetched separately to reach one length.
+- ``env_count``: a count setting from the environment.
+- ``bad_request``, ``not_found``, ``unprocessable``, ``not_ready``: HTTP errors.
+- ``segments``, ``label``: catalog paths.
+- ``Access``, ``access``, ``READ_DATA``: looking nodes up as the requesting user.
 - ``SharedResults``: request coalescing and a short result cache.
 - ``conditional``, ``encode_json``, ``etag``: ETag / 304 responses.
 """
 
 import asyncio
 import hashlib
-import inspect
 import json
-import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
-import anyio
-import anyio.to_thread
-from fastapi import HTTPException, Request, Response
-from starlette.status import HTTP_503_SERVICE_UNAVAILABLE
-from tiled.adapters.utils import DataNotReadyError
-from tiled.ndslice import NDSlice
-
-logger = logging.getLogger(__name__)
+from fastapi import Depends, HTTPException, Request, Response, Security
+from starlette.status import (
+    HTTP_400_BAD_REQUEST,
+    HTTP_404_NOT_FOUND,
+    HTTP_422_UNPROCESSABLE_CONTENT,
+    HTTP_503_SERVICE_UNAVAILABLE,
+)
+from tiled.server.authentication import (  # type: ignore
+    check_scopes,
+    get_current_access_tags,
+    get_current_principal,
+    get_current_scopes,
+    get_session_state,
+)
+from tiled.server.dependencies import get_entry, get_root_tree  # type: ignore
+from tiled.server.schemas import Principal
+from tiled.type_aliases import AccessTags, Scopes
 
 
 def env_count(name: str, default: int) -> int:
@@ -36,6 +45,22 @@ def env_count(name: str, default: int) -> int:
 RETRY_AFTER_SECONDS = int(os.getenv("TILED_ARRAY_RETRY_AFTER", "1"))
 
 
+# Route dependency requiring the ``read:data`` scope: ``_=api.READ_DATA``.
+READ_DATA = Security(check_scopes, scopes=["read:data"])
+
+
+def bad_request(detail: str) -> HTTPException:
+    return HTTPException(status_code=HTTP_400_BAD_REQUEST, detail=detail)
+
+
+def not_found(detail: str) -> HTTPException:
+    return HTTPException(status_code=HTTP_404_NOT_FOUND, detail=detail)
+
+
+def unprocessable(detail: str) -> HTTPException:
+    return HTTPException(status_code=HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
+
+
 def not_ready(detail: str) -> HTTPException:
     """A 503 telling the client to retry shortly."""
     return HTTPException(
@@ -45,89 +70,55 @@ def not_ready(detail: str) -> HTTPException:
     )
 
 
-async def read_leaf(
-    adapter, label: str, *, retries: int, delay: float, slice: tuple | None = None
-):
-    """Read an array adapter, optionally only ``slice`` of it.
-
-    Tiled raises ``DataNotReadyError`` when the file has fewer frames than the
-    catalog advertises (a live write that hasn't landed). That is retried
-    ``retries`` times, ``delay`` seconds apart, then answered with 503.
-    """
-    args = () if slice is None else (NDSlice(*slice),)
-    for attempt in range(retries + 1):
-        try:
-            if inspect.iscoroutinefunction(adapter.read):
-                return await adapter.read(*args)
-            return await anyio.to_thread.run_sync(adapter.read, *args)
-        except DataNotReadyError as err:
-            if attempt == retries:
-                raise not_ready(str(err)) from None
-            logger.info(
-                "Data for %s not ready (attempt %d/%d): %s",
-                label,
-                attempt + 1,
-                retries + 1,
-                err,
-            )
-            await anyio.sleep(delay)
-    raise AssertionError("unreachable")  # pragma: no cover
+def segments(path: str) -> tuple[str, ...]:
+    """A catalog path's segments, ignoring empty ones."""
+    return tuple(s for s in path.strip("/").split("/") if s)
 
 
-async def reconcile_lengths(
-    fetch: Callable[[], Awaitable[tuple[Any, dict[str, int]]]],
-    first: tuple[Any, dict[str, int]],
-    label: str,
-    *,
-    retries: int,
-    delay: float,
-    what: str = "channel",
-) -> tuple[Any, dict[str, int], int]:
-    """Re-fetch channels until they all reach the longest length first seen.
+def label(path: tuple[str, ...]) -> str:
+    return "/".join(path)
 
-    Channels fetched one after another can race a live write and land at
-    different lengths. ``first`` is the first fetch, ``(values, lengths)``;
-    ``fetch`` repeats it. Gives up after ``retries`` (or when a re-fetch fails)
-    and returns the latest ``(values, lengths, common_len)``, ``common_len``
-    being the length every channel has, to truncate to.
-    """
-    values, lengths = first
-    target_len = max(lengths.values())
-    for attempt in range(retries):
-        if min(lengths.values()) >= target_len:
-            break
-        logger.info(
-            "Cross-%s length mismatch for '%s' (attempt %d/%d): %s, "
-            "waiting to reach %d",
-            what,
-            label,
-            attempt + 1,
-            retries,
-            lengths,
-            target_len,
+
+@dataclass
+class Access:
+    """Looks nodes up as the requesting user, through Tiled's access policy."""
+
+    request: Request
+    principal: Principal | None
+    access_tags: AccessTags | None
+    scopes: Scopes
+    root_tree: object
+    session_state: dict
+
+    async def entry(self, path: tuple[str, ...]):
+        """The node at ``path``; 404 if the user can't see it (403 if they can
+        see it but lack ``read:data``)."""
+        return await get_entry(
+            label(path),
+            ["read:data"],
+            self.principal,
+            self.access_tags,
+            self.scopes,
+            self.root_tree,
+            self.session_state,
+            self.request.state.metrics,
+            None,
+            getattr(self.request.app.state, "access_policy", None),
         )
-        await anyio.sleep(delay)
-        try:
-            # commit only a complete re-fetch, so values and lengths agree
-            values, lengths = await fetch()
-        except Exception as e:
-            logger.info(
-                "Re-fetch failed while reconciling %s lengths for '%s': %s",
-                what,
-                label,
-                e,
-            )
-            break
-    if min(lengths.values()) < target_len:
-        logger.info(
-            "Giving up on cross-%s reconciliation for '%s' after %d attempt(s), "
-            "falling back to shortest: %s",
-            what,
-            label,
-            retries,
-            lengths,
-        )
-    return values, lengths, min(target_len, min(lengths.values()))
+
+
+def access(
+    request: Request,
+    principal: Principal | None = Depends(get_current_principal),  # type: ignore  # noqa: B008
+    root_tree=Depends(get_root_tree),  # type: ignore  # noqa: B008
+    session_state: dict = Depends(get_session_state),  # type: ignore  # noqa: B008
+    authn_access_tags: AccessTags | None = Depends(get_current_access_tags),  # type: ignore  # noqa: B008
+    authn_scopes: Scopes = Depends(get_current_scopes),  # type: ignore  # noqa: B008
+) -> Access:
+    """Route dependency: ``access: api.Access = Depends(api.access)``."""
+    return Access(
+        request, principal, authn_access_tags, authn_scopes, root_tree, session_state
+    )
 
 
 class SharedResults:
