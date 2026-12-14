@@ -19,10 +19,11 @@ beamlines:
 
 # The tiled server config, rendered into a ConfigMap mounted at /deploy/config.
 config:
-  # Opt in to the dls-tiled plugins by listing their routers, e.g. the ViSR binning
-  # endpoint:
+  # Opt in to the dls-tiled plugins by listing their routers, e.g. the ViSR spectroscopy
+  # and tomography endpoints:
   # routers:
-  #   - dls_tiled.visr:visr_router
+  #   - dls_tiled.visr.spectroscopy:spectroscopy_router
+  #   - dls_tiled.visr.tomography:tomography_router
   # Opt in to the DLS access policy (OPA-backed; see the README for every argument):
   # access_control:
   #   access_policy: dls_tiled.policy:DiamondOpenPolicyAgentAuthorizationPolicy
@@ -158,6 +159,7 @@ envoy:
     - api/v1/(awkward/buffers|awkward/full|asset/bytes|asset/manifest)
     - api/v1/stream/(single|close)
     - (api/v1|custom)/binned
+    - (api/v1|custom)/tomography/(summary|projection|sinogram)
     - zarr/v[23]
   # Name of the entry in .Values.beamlines that catch-all (unmatched) requests
   # are routed to.
@@ -214,7 +216,6 @@ autoscaling:
 # Additional volumes on the output Deployment definition.
 volumes: []
 
-
 # Additional volumeMounts on the output Deployment definition.
 volumeMounts:
   - name: config
@@ -227,13 +228,12 @@ tolerations: []
 
 affinity: {}
 
-
 # Additional envVars to mount to the pod. The API key secret is optional so the
 # chart installs without it; create a secret named tiled-secrets to set the key.
 extraEnvVars:
-- name: TILED_SINGLE_USER_API_KEY
-  valueFrom:
-    secretKeyRef:
-      name: tiled-secrets
-      key: TILED_SINGLE_USER_API_KEY
-      optional: true
+  - name: TILED_SINGLE_USER_API_KEY
+    valueFrom:
+      secretKeyRef:
+        name: tiled-secrets
+        key: TILED_SINGLE_USER_API_KEY
+        optional: true

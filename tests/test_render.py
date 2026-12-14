@@ -9,8 +9,9 @@ from tiled.catalog import in_memory
 from tiled.client import Context, from_context
 from tiled.server.app import build_app
 
-from dls_tiled import rendering, visr
+from dls_tiled import rendering
 from dls_tiled.rendering import Viewport
+from dls_tiled.visr import spectroscopy as visr
 from dls_tiled.visr import visr_router
 
 

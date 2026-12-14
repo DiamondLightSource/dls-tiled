@@ -294,6 +294,25 @@ def to_png(image, coverage, colour=0, vmin=None, vmax=None, outline=None) -> byt
     return _encode_png(rgba)
 
 
+def to_grey_png(image, vmin=None, vmax=None, percentiles=(0.5, 99.5)) -> bytes:
+    """A greyscale PNG, transparent where the image isn't finite. Without
+    ``vmin``/``vmax`` it is scaled to the ``percentiles`` of its values, so a
+    few hot or dead pixels don't wash it out. Row 0 is the top row."""
+    image = numpy.asarray(image, dtype=float)
+    finite = numpy.isfinite(image)
+    valid = image[finite]
+    lo_p, hi_p = numpy.percentile(valid, percentiles) if valid.size else (0.0, 1.0)
+    lo = float(lo_p) if vmin is None else vmin
+    hi = float(hi_p) if vmax is None else vmax
+    scaled = numpy.zeros(image.shape)
+    if hi > lo:
+        scaled = numpy.clip((numpy.where(finite, image, lo) - lo) / (hi - lo), 0, 1)
+    rgba = numpy.zeros(image.shape + (4,), dtype=numpy.uint8)
+    rgba[..., :3] = numpy.round(scaled * 255)[..., None]
+    rgba[..., 3] = numpy.where(finite, 255, 0)
+    return _encode_png(rgba)
+
+
 def _encode_png(rgba) -> bytes:
     height, width, _ = rgba.shape
     raw = b"".join(b"\x00" + rgba[r].tobytes() for r in range(height))

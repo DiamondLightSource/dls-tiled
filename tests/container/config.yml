@@ -10,4 +10,5 @@ trees:
       writable_storage: "/tmp/data"
       init_if_not_exists: true
 routers:
-  - dls_tiled.visr:visr_router
+  - dls_tiled.visr.spectroscopy:spectroscopy_router
+  - dls_tiled.visr.tomography:tomography_router
