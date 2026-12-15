@@ -33,6 +33,7 @@ from tiled.server.authentication import (  # type: ignore
 )
 from tiled.server.dependencies import get_entry, get_root_tree  # type: ignore
 from tiled.server.schemas import Principal
+from tiled.server.utils import filter_for_access
 from tiled.type_aliases import AccessTags, Scopes
 
 
@@ -104,6 +105,19 @@ class Access:
             self.request.state.metrics,
             None,
             getattr(self.request.app.state, "access_policy", None),
+        )
+
+    async def search(self, path: tuple[str, ...]):
+        """The container at ``path``, narrowed to the nodes under it the user may
+        read data from, ready for ``.search(query)``."""
+        return await filter_for_access(
+            await self.entry(path),
+            getattr(self.request.app.state, "access_policy", None),
+            self.principal,
+            self.access_tags,
+            self.scopes,
+            ["read:data"],
+            self.request.state.metrics,
         )
 
 

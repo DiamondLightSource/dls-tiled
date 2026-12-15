@@ -3,11 +3,13 @@
 Enable it in the tiled config with
 ``routers: [dls_tiled.visr.tomography:tomography_router]``.
 
-One tomography scan writes three runs (darks, flats, projections) sharing a
-``tomography_group``. Every route takes the full catalog path of the
-projections run (e.g. ``b01-1/cm12345/cm12345-1/<uid>``) and finds its darks and
-flats from its ``darks_uid``/``flats_uid``, as siblings in the same container.
-Runs are looked up through Tiled's access policy, as its own routes do.
+One tomography scan writes a group of runs (darks, flats and projections, in
+any order and possibly repeated) sharing a ``tomography_group``; each run has
+its ``tomography_group_index`` and the group's ``tomography_group_size``. Every
+route takes the full catalog path of a projections run (e.g.
+``b01-1/cm12345/cm12345-1/<uid>``) and finds the rest of its group by searching
+the container it is in. Runs are looked up through Tiled's access policy, as
+its own routes do.
 """
 
 import asyncio
@@ -29,6 +31,7 @@ from starlette.status import (
     HTTP_503_SERVICE_UNAVAILABLE,
 )
 from tiled.adapters.utils import ShapeMismatchError
+from tiled.queries import Eq
 from tiled.server.core import NoEntry
 
 from dls_tiled import api, bluesky, rendering
@@ -51,7 +54,9 @@ SINOGRAM_CACHE_SIZE = api.env_count("DLS_TILED_TOMOGRAPHY_SINOGRAM_CACHE_SIZE", 
 # Largest ``size``: JSON costs far more per pixel than PNG.
 MAX_SIZE = {"json": 1024, "png": 4096}
 
-CALIBRATION_UID_KEYS = {"dark": "darks_uid", "flat": "flats_uid"}
+CALIBRATION_KINDS = ("dark", "flat")
+# Most runs read from one group; a group with more is refused.
+MAX_GROUP_RUNS = api.env_count("DLS_TILED_TOMOGRAPHY_MAX_GROUP_RUNS", 100)
 
 tomography_router = APIRouter(prefix="/tomography")
 
@@ -69,6 +74,10 @@ class Run(NamedTuple):
     @property
     def label(self) -> str:
         return api.label(self.path)
+
+    @property
+    def uid(self) -> str:
+        return str(self.start.get("uid") or self.path[-1])
 
     @property
     def image_data_key(self) -> str:
@@ -107,14 +116,7 @@ class Run(NamedTuple):
             return None
 
 
-async def _run(access: api.Access, path: tuple[str, ...]) -> Run | None:
-    """The run at ``path``, or None if there is none (or the user can't see it)."""
-    try:
-        node = await access.entry(path)
-    except HTTPException as e:
-        if e.status_code == HTTP_404_NOT_FOUND:
-            return None
-        raise
+def _as_run(path: tuple[str, ...], node) -> Run | None:
     metadata = node.metadata() or {}
     start = metadata.get("start")
     if not isinstance(start, dict):
@@ -123,7 +125,14 @@ async def _run(access: api.Access, path: tuple[str, ...]) -> Run | None:
 
 
 async def _projections_run(access: api.Access, path: tuple[str, ...]) -> Run:
-    run = await _run(access, path) if path else None
+    """The projections run at ``path``; 404 if there is none."""
+    run = None
+    if path:
+        try:
+            run = _as_run(path, await access.entry(path))
+        except HTTPException as e:
+            if e.status_code != HTTP_404_NOT_FOUND:
+                raise
     if run is None:
         raise api.not_found(f"No run at '{api.label(path)}'")
     if run.start.get("image_type") != "projection":
@@ -282,47 +291,73 @@ async def _exposure(run: Run) -> float | None:
     return _acquire_time(stream.metadata(), run.image_data_key)
 
 
+def _group_size(run: Run) -> int | None:
+    size = run.start.get("tomography_group_size")
+    return size if isinstance(size, int) and size > 0 else None
+
+
+class Group(NamedTuple):
+    """A projections run's tomography group: its runs so far, by
+    ``tomography_group_index``."""
+
+    id: str
+    size: int
+    runs: tuple[Run, ...]
+
+    @property
+    def complete(self) -> bool:
+        """All its runs have been taken and have stopped: no more will come."""
+        return len(self.runs) == self.size and all(r.stop for r in self.runs)
+
+    @property
+    def state(self) -> tuple:
+        """What changes as runs are added and stop, for result keys."""
+        return tuple((r.path, r.stop is not None) for r in self.runs)
+
+
+async def _group(access: api.Access, projections: Run) -> Group:
+    """The projections run's group, found by searching its container for its
+    ``tomography_group``; 422 if it has none or the group is inconsistent."""
+    group = projections.start.get("tomography_group")
+    size = _group_size(projections)
+    if not isinstance(group, str) or not group or size is None:
+        raise api.unprocessable(
+            f"Run '{projections.label}' has no 'tomography_group' and "
+            "'tomography_group_size', so its darks and flats can't be found"
+        )
+    parent = projections.path[:-1]
+    found = (await access.search(parent)).search(Eq("start.tomography_group", group))
+    runs = [
+        run
+        for key, node in await found.items_range(0, MAX_GROUP_RUNS + 1)
+        if (run := _as_run((*parent, key), node)) is not None
+    ]
+    if len(runs) > min(size, MAX_GROUP_RUNS):
+        raise api.unprocessable(
+            f"Tomography group {group!r} of '{projections.label}' has more runs "
+            f"than its tomography_group_size {size}"
+        )
+    runs.sort(key=lambda r: (r.start.get("tomography_group_index", size), r.path))
+    return Group(group, size, tuple(runs))
+
+
 class Calibration(NamedTuple):
-    """A projections run's darks or flats run, checked against it."""
+    """A darks or flats run of a projections run's group, checked against it."""
 
     kind: str
-    uid: str
     run: Run
     frames: Frames
-    exposure: float | None
+    exposure: float
 
 
 async def _calibration(
-    access: api.Access,
-    projections: Run,
-    kind: str,
-    frame_shape: tuple,
-    exposure: float | None,
+    run: Run, projections: Run, frame_shape: tuple, exposure: float | None
 ) -> Calibration:
-    """The darks or flats run the projections run names, or 422 saying why it
-    can't be used."""
-    uid_key = CALIBRATION_UID_KEYS[kind]
-    uid = projections.start.get(uid_key)
-    if not isinstance(uid, str) or not uid:
-        raise api.unprocessable(
-            f"Projections run '{projections.label}' has no '{uid_key}', so it "
-            f"can't be {kind}-corrected"
-        )
-    run = await _run(access, (*projections.path[:-1], uid))
-    if run is None:
-        raise api.unprocessable(
-            f"The {kind}s run '{uid}' named by projections run "
-            f"'{projections.label}' was not found"
-        )
-    if run.start.get("image_type") != kind:
-        raise api.unprocessable(
-            f"Run '{run.label}', the {uid_key} of '{projections.label}', has "
-            f"image_type {run.start.get('image_type')!r}, not {kind!r}"
-        )
+    """A stopped darks or flats run, or 422 saying why it can't be used."""
+    kind = run.start["image_type"]
     frames = await _frames(run)
     if frames.n == 0:
-        # _frames has already refused a finished run without frames
-        raise api.not_ready(f"The {kind}s run '{run.label}' has no frames yet")
+        raise api.unprocessable(f"The {kind}s run '{run.label}' has no frames")
     if frame_shape and frames.shape != frame_shape:
         raise api.unprocessable(
             f"The {kind}s of '{run.label}' are {list(frames.shape)}, but the "
@@ -342,17 +377,32 @@ async def _calibration(
             f"The {kind}s of '{run.label}' were exposed for {run_exposure} s, "
             f"but the projections of '{projections.label}' for {exposure} s"
         )
-    return Calibration(kind, uid, run, frames, run_exposure)
+    return Calibration(kind, run, frames, run_exposure)
 
 
 async def _calibrations(
-    access: api.Access, run: Run, frames: Frames, exposure: float | None
-) -> list[Calibration]:
-    """The run's darks and flats, in that order."""
-    return [
-        await _calibration(access, run, kind, frames.shape, exposure)
-        for kind in CALIBRATION_UID_KEYS
-    ]
+    group: Group, projections: Run, frames: Frames, exposure: float | None
+) -> dict[str, list[Calibration]]:
+    """The group's stopped darks and flats runs (runs still being written join
+    once they stop). With none of a kind: 503 while the group is incomplete,
+    422 once it is complete."""
+    found = {}
+    for kind in CALIBRATION_KINDS:
+        runs = [r for r in group.runs if r.start.get("image_type") == kind and r.stop]
+        if not runs:
+            if group.complete:
+                raise api.unprocessable(
+                    f"Tomography group {group.id!r} of '{projections.label}' is "
+                    f"complete but has no {kind}s, so it can't be {kind}-corrected"
+                )
+            raise api.not_ready(
+                f"Tomography group {group.id!r} of '{projections.label}' has no "
+                f"finished {kind}s yet"
+            )
+        found[kind] = [
+            await _calibration(r, projections, frames.shape, exposure) for r in runs
+        ]
+    return found
 
 
 _means: "OrderedDict[tuple, asyncio.Task]" = OrderedDict()
@@ -364,10 +414,10 @@ def _forget_failure(cache: OrderedDict, key: tuple, task: asyncio.Task) -> None:
         del cache[key]
 
 
-async def _mean_frame(calibration: Calibration) -> numpy.ndarray:
-    """The mean of a darks or flats run's frames, kept for reuse by run path and
-    frame count. Read one frame at a time; concurrent callers share one read."""
-    key = (calibration.run.path, calibration.frames.n)
+async def _run_mean(calibration: Calibration) -> numpy.ndarray:
+    """The mean of a stopped darks or flats run's frames, kept for reuse by run
+    uid. Read one frame at a time; concurrent callers share one read."""
+    key = (calibration.run.uid,)
     task = _means.get(key)
     if task is None:
         run, frames = calibration.run, calibration.frames
@@ -387,6 +437,23 @@ async def _mean_frame(calibration: Calibration) -> numpy.ndarray:
     else:
         _means.move_to_end(key)
     return await asyncio.shield(task)
+
+
+async def _mean_frame(calibrations: list[Calibration]) -> numpy.ndarray:
+    """The mean frame of several darks or flats runs, each weighted by its
+    frame count."""
+    means = [await _run_mean(c) for c in calibrations]
+    counts = [c.frames.n for c in calibrations]
+    if len(means) == 1:
+        return means[0]
+
+    def combine():
+        weights = numpy.asarray(counts, dtype=numpy.float64) / sum(counts)
+        return numpy.tensordot(weights, numpy.stack(means), axes=1).astype(
+            numpy.float32
+        )
+
+    return await anyio.to_thread.run_sync(combine)
 
 
 @dataclass
@@ -492,15 +559,19 @@ async def _respond(request: Request, key: tuple, compute):
     return api.conditional(request, payload, media, tag)
 
 
-def _key(name: str, request: Request, run: Run, frames: Frames) -> tuple:
-    """A shared result's key: it changes as frames arrive and when the run
-    stops, so a result is never reused once the run has moved on."""
+def _key(
+    name: str, request: Request, run: Run, frames: Frames, group: Group | None
+) -> tuple:
+    """A shared result's key: it changes as frames arrive and as the group's
+    runs are added and stop, so a result is never reused once the scan has
+    moved on."""
     return (
         name,
         run.path,
         tuple(sorted(request.query_params.multi_items())),
         run.stop is not None,
         frames,
+        None if group is None else group.state,
     )
 
 
@@ -511,40 +582,69 @@ async def summary(  # type: ignore
     access: api.Access = Depends(api.access),  # noqa: B008
     _=api.READ_DATA,
 ):
-    """A projections run's progress and calibration.
+    """A projections run's progress, group and calibration.
 
-    Returns its ``tomography_group``, ``darks_uid``/``flats_uid``, the data keys,
-    ``n_projections`` (frames so far) and ``n_expected`` (``null`` if unknown),
-    an angle per frame so far with ``angle_source`` and ``n_angles_recorded``,
-    ``frame_shape``, ``finished`` (stop document present) and ``exit_status``.
-    ``calibration`` describes the darks and flats, or is ``null`` with
-    ``calibration_error`` saying why they can't be used.
+    Returns its ``tomography_group``, ``group`` (``size``, ``complete``: all its
+    runs taken and stopped, and ``runs`` by index, or ``null`` if it can't be
+    found), the data keys, ``n_projections`` (frames so far) and ``n_expected``
+    (``null`` if unknown), an angle per frame so far with ``angle_source`` and
+    ``n_angles_recorded``, ``frame_shape``, ``finished`` (stop document
+    present) and ``exit_status``. ``calibration`` gives the darks and flats
+    runs used, or is ``null`` with ``calibration_error`` saying why they can't
+    be used yet (or at all).
     """
     run = await _projections_run(access, api.segments(path))
     frames = await _frames(run)
+    group, error = None, None
+    try:
+        group = await _group(access, run)
+    except HTTPException as e:
+        if e.status_code != HTTP_422_UNPROCESSABLE_CONTENT:
+            raise
+        error = e.detail
 
     async def compute():
         angles = await _angles(run)
         per_frame, angle_source = angles.per_frame(frames.n)
         exposure = await _exposure(run)
-        calibration, error = None, None
-        try:
-            calibration = {
-                c.kind: {"uid": c.uid, "n_frames": c.frames.n, "exposure": c.exposure}
-                for c in await _calibrations(access, run, frames, exposure)
-            }
-        except HTTPException as e:
-            if e.status_code not in (
-                HTTP_422_UNPROCESSABLE_CONTENT,
-                HTTP_503_SERVICE_UNAVAILABLE,
-            ):
-                raise
-            error = e.detail
+        calibration, calibration_error = None, error
+        if group is not None:
+            try:
+                calibration = {
+                    kind: {
+                        "runs": [c.run.uid for c in found],
+                        "n_frames": sum(c.frames.n for c in found),
+                        "exposure": found[0].exposure,
+                    }
+                    for kind, found in (
+                        await _calibrations(group, run, frames, exposure)
+                    ).items()
+                }
+            except HTTPException as e:
+                if e.status_code not in (
+                    HTTP_422_UNPROCESSABLE_CONTENT,
+                    HTTP_503_SERVICE_UNAVAILABLE,
+                ):
+                    raise
+                calibration_error = e.detail
         output = {
             "path": run.label,
             "tomography_group": run.start.get("tomography_group"),
-            "darks_uid": run.start.get("darks_uid"),
-            "flats_uid": run.start.get("flats_uid"),
+            "group": None
+            if group is None
+            else {
+                "size": group.size,
+                "complete": group.complete,
+                "runs": [
+                    {
+                        "uid": r.uid,
+                        "index": r.start.get("tomography_group_index"),
+                        "image_type": r.start.get("image_type"),
+                        "finished": r.stop is not None,
+                    }
+                    for r in group.runs
+                ],
+            },
             "image_data_key": run.image_data_key,
             "rotation_angle_key": run.start.get("rotation_angle_key"),
             "n_projections": frames.n,
@@ -559,11 +659,12 @@ async def summary(  # type: ignore
             "exit_status": (run.stop or {}).get("exit_status"),
             "exposure": exposure,
             "calibration": calibration,
-            "calibration_error": error,
+            "calibration_error": calibration_error,
         }
         return api.encode_json(output), "application/json"
 
-    return await _respond(request, _key("summary", request, run, frames), compute)
+    key = _key("summary", request, run, frames, group)
+    return await _respond(request, key, compute)
 
 
 def _nearest(angles: numpy.ndarray, angle: float) -> int:
@@ -586,7 +687,7 @@ async def projection(  # type: ignore
     _=api.READ_DATA,
 ):
     """One projection, flat- and dark-corrected: ``(P - D) / (F - D)`` with D and
-    F the mean dark and flat frames.
+    F the mean frames of all the group's finished darks and flats runs.
 
     The frame is ``index``, else the one nearest ``angle`` (degrees; a frame
     whose angle isn't recorded yet counts at its setpoint), else the latest. It
@@ -605,11 +706,10 @@ async def projection(  # type: ignore
         raise api.bad_request("angle must be finite")
     run = await _projections_run(access, api.segments(path))
     frames = await _frames(run)
+    group = await _group(access, run)
 
     async def compute():
-        dark_run, flat_run = await _calibrations(
-            access, run, frames, await _exposure(run)
-        )
+        calibrations = await _calibrations(group, run, frames, await _exposure(run))
         expected = _expected(run)
         if frames.n == 0:
             raise api.not_ready(f"Run '{run.label}' has no projections yet")
@@ -632,8 +732,8 @@ async def projection(  # type: ignore
         else:
             raise api.not_found(f"Run '{run.label}' has {frames.n} projections")
         raw = await run.read("primary", run.image_data_key, slice=frames.at(chosen))
-        dark = await _mean_frame(dark_run)
-        flat = await _mean_frame(flat_run)
+        dark = await _mean_frame(calibrations["dark"])
+        flat = await _mean_frame(calibrations["flat"])
         factor = _factor(max(frames.shape), size)
         # this frame's own source: readback, or its setpoint while that lags
         source = (
@@ -660,7 +760,8 @@ async def projection(  # type: ignore
 
         return await anyio.to_thread.run_sync(produce)
 
-    return await _respond(request, _key("projection", request, run, frames), compute)
+    key = _key("projection", request, run, frames, group)
+    return await _respond(request, key, compute)
 
 
 @tomography_router.get("/sinogram/{path:path}")
@@ -691,11 +792,10 @@ async def sinogram(  # type: ignore
     _check_view(format, size, vmin, vmax)
     run = await _projections_run(access, api.segments(path))
     frames = await _frames(run)
+    group = await _group(access, run)
 
     async def compute():
-        dark_run, flat_run = await _calibrations(
-            access, run, frames, await _exposure(run)
-        )
+        calibrations = await _calibrations(group, run, frames, await _exposure(run))
         if frames.n == 0:
             raise api.not_ready(f"Run '{run.label}' has no projections yet")
         height, width = frames.shape
@@ -705,8 +805,8 @@ async def sinogram(  # type: ignore
         raw = await _raw_sinogram(run, frames, chosen)
         angles = await _angles_for(run, frames.n)
         per_frame, angle_source = angles.per_frame(frames.n)
-        dark = await _mean_frame(dark_run)
-        flat = await _mean_frame(flat_run)
+        dark = await _mean_frame(calibrations["dark"])
+        flat = await _mean_frame(calibrations["flat"])
         factor = _factor(width, size)
         row_factor = _factor(frames.n, size)
 
@@ -732,7 +832,8 @@ async def sinogram(  # type: ignore
 
         return await anyio.to_thread.run_sync(produce)
 
-    return await _respond(request, _key("sinogram", request, run, frames), compute)
+    key = _key("sinogram", request, run, frames, group)
+    return await _respond(request, key, compute)
 
 
 # --- Reconstruction workflow (not implemented) -----------------------------------
@@ -748,27 +849,22 @@ async def sinogram(  # type: ignore
 #     access: api.Access = Depends(api.access),  # noqa: B008
 #     _=api.READ_DATA,  # scope TBD
 # ):
-#     """Submit the reconstruction of a finished projections run, once: a repeat
-#     call returns the existing submission."""
+#     """Submit the reconstruction of a projections run's group, once per group:
+#     a repeat call returns the existing submission."""
 #     run = await _projections_run(access, api.segments(path))
-#     if run.stop is None:
-#         raise HTTPException(status_code=409, detail=f"'{run.label}' is running")
-#     frames = await _frames(run)
-#     # Submit only with all three image types (the plan makes darks and flats
-#     # optional): _projections_run has checked this is the projections run, and
-#     # _calibrations answers 422, so nothing is submitted, unless its darks and
-#     # flats runs exist, are of their image_type and match its frames.
-#     darks, flats = await _calibrations(access, run, frames, await _exposure(run))
-#     group = run.start.get("tomography_group")
-#     for calibration in (darks, flats):
-#         if calibration.run.start.get("tomography_group") != group:
-#             raise api.unprocessable(
-#                 f"'{calibration.run.label}' isn't in the tomography_group "
-#                 f"{group!r} of '{run.label}'"
-#             )
-#     existing = await _find_submission(run)  # e.g. in the run's metadata
+#     group = await _group(access, run)
+#     if not group.complete:
+#         raise api.not_ready(f"Tomography group {group.id!r} isn't complete yet")
+#     # Complete, so _calibrations answers 422 (nothing submitted) unless the
+#     # group has darks and flats matching every projections run's frames.
+#     projections = [r for r in group.runs if r.start.get("image_type") == "projection"]
+#     calibrations = [
+#         await _calibrations(group, p, await _frames(p), await _exposure(p))
+#         for p in projections
+#     ]
+#     existing = await _find_submission(group)  # keyed by group.id
 #     if existing is not None:
 #         return existing
-#     submission = await _submit_workflow(run, darks, flats, frames)
-#     await _record_submission(run, submission)
+#     submission = await _submit_workflow(group, projections, calibrations)
+#     await _record_submission(group, submission)
 #     return submission
