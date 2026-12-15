@@ -12,12 +12,12 @@ from tiled.catalog import in_memory
 from tiled.client import Context, from_context
 from tiled.server.app import build_app
 
-from dls_tiled import visr
-from dls_tiled.visr import (
+from dls_tiled.visr import spectroscopy as visr
+from dls_tiled.visr import visr_router
+from dls_tiled.visr.spectroscopy import (
     compute_binned_image,
     get_data,
     get_setpoints,
-    visr_router,
 )
 
 

@@ -1,18 +1,16 @@
-"""ViSR plugin: server-side 2-D binning of scan data.
+"""ViSR spectroscopy plugin: server-side 2-D binning of scan data.
 
-Enable it in the tiled config with ``routers: [dls_tiled.visr:visr_router]``.
+Enable it in the tiled config with
+``routers: [dls_tiled.visr.spectroscopy:spectroscopy_router]`` (or the older
+``dls_tiled.visr:visr_router``).
 """
 
-import asyncio
 import enum
 import functools
-import hashlib
-import inspect
 import json
 import logging
 import os
 import re
-import time
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -24,37 +22,16 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
-    Response,
-    Security,
 )
 from h5py._hl.dataset import Dataset as H5Dataset
-from scanspec.core import stack2dimension
-from scanspec.specs import Spec
-from starlette.status import (
-    HTTP_422_UNPROCESSABLE_CONTENT,
-    HTTP_503_SERVICE_UNAVAILABLE,
-)
-from tiled.adapters.utils import DataNotReadyError
-from tiled.server.authentication import (  # type: ignore
-    check_scopes,
-    get_current_access_tags,
-    get_current_principal,
-    get_current_scopes,
-    get_session_state,
-)
 from tiled.server.core import NoEntry
-from tiled.server.dependencies import get_root_tree  # type: ignore
-from tiled.server.schemas import Principal
-from tiled.type_aliases import AccessTags, Scopes
 
-from dls_tiled import rendering
+from dls_tiled import api, bluesky, rendering
 
 logger = logging.getLogger(__name__)
 
 
-def _env_count(name: str, default: int) -> int:
-    """A non-negative count from the environment (a negative one counts as 0)."""
-    return max(0, int(os.getenv(name, str(default))))
+_env_count = api.env_count
 
 
 CROSS_CHANNEL_RETRIES = _env_count("DLS_TILED_VISR_CROSS_CHANNEL_RETRIES", 5)
@@ -65,8 +42,7 @@ CROSS_CHANNEL_RETRY_DELAY = float(
 # catalog advertises, i.e. a live write hasn't landed yet. It is retryable.
 NOT_READY_RETRIES = _env_count("DLS_TILED_VISR_NOT_READY_RETRIES", 3)
 NOT_READY_RETRY_DELAY = float(os.getenv("DLS_TILED_VISR_NOT_READY_RETRY_DELAY", "0.2"))
-# The Retry-After Tiled's own array routes send for the same condition.
-RETRY_AFTER_SECONDS = int(os.getenv("TILED_ARRAY_RETRY_AFTER", "1"))
+RETRY_AFTER_SECONDS = api.RETRY_AFTER_SECONDS
 
 
 class ScanType(enum.Enum):
@@ -74,34 +50,18 @@ class ScanType(enum.Enum):
     FlyScan = "FlyScan"
 
 
-visr_router = APIRouter()
+spectroscopy_router = APIRouter()
 
 
 BINNED_CACHE_SECONDS = float(os.getenv("DLS_TILED_VISR_CACHE_SECONDS", "0.5"))
-_recent: dict[tuple, tuple[float, tuple]] = {}
-_inflight: dict[tuple, asyncio.Task] = {}
+_results = api.SharedResults()
+_recent = _results.recent
+_inflight = _results.inflight
 
 
 async def _shared(key: tuple, compute):
-    """Await ``compute()`` once for concurrent callers with the same key, and reuse
-    its result for ``BINNED_CACHE_SECONDS``. Errors are shared with the callers
-    waiting on that call but never kept. A cache time of 0 turns this off.
-
-    The call runs as its own task, so a caller that goes away (a client
-    disconnecting cancels its request) doesn't cancel it for the others.
-    """
-    if BINNED_CACHE_SECONDS <= 0:
-        return await compute()
-    hit = _recent.get(key)
-    if hit is not None and time.monotonic() - hit[0] < BINNED_CACHE_SECONDS:
-        return hit[1]
-    task = _inflight.get(key)
-    if task is None:
-        task = asyncio.ensure_future(_compute_and_keep(key, compute))
-        # Mark any error as retrieved, so a call nobody waited on doesn't warn.
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())
-        _inflight[key] = task
-    return await asyncio.shield(task)
+    """``api.SharedResults.get`` for ``BINNED_CACHE_SECONDS``."""
+    return await _results.get(key, compute, BINNED_CACHE_SECONDS)
 
 
 async def _run_progress(root, uid) -> tuple:
@@ -125,18 +85,6 @@ async def _run_progress(root, uid) -> tuple:
     return (stopped, shape)
 
 
-async def _compute_and_keep(key: tuple, compute):
-    try:
-        result = await compute()
-    finally:
-        _inflight.pop(key, None)
-    now = time.monotonic()
-    for stale in [k for k, (t, _) in _recent.items() if now - t > BINNED_CACHE_SECONDS]:
-        del _recent[stale]
-    _recent[key] = (now, result)
-    return result
-
-
 async def get_data(root, segments) -> H5Dataset | numpy.ndarray | dict:
     try:
         adapter = await root.lookup_adapter(segments)
@@ -151,31 +99,14 @@ async def get_data(root, segments) -> H5Dataset | numpy.ndarray | dict:
             return {"adapter_type": adapter_type, "children": list(keys)}
         except Exception:
             raise
-    else:
-        # Leaf node - read it. A file that is still behind the catalog is retried
-        # briefly, then reported as 503 with Retry-After (as Tiled's own routes
-        # do) rather than as an error the client can't tell from a bad request.
-        for attempt in range(NOT_READY_RETRIES + 1):
-            try:
-                if inspect.iscoroutinefunction(adapter.read):
-                    return await adapter.read()
-                return await anyio.to_thread.run_sync(adapter.read)
-            except DataNotReadyError as err:
-                if attempt == NOT_READY_RETRIES:
-                    raise HTTPException(
-                        status_code=HTTP_503_SERVICE_UNAVAILABLE,
-                        detail=str(err),
-                        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
-                    ) from None
-                logger.info(
-                    "Data for %s not ready (attempt %d/%d): %s",
-                    "/".join(segments),
-                    attempt + 1,
-                    NOT_READY_RETRIES + 1,
-                    err,
-                )
-                await anyio.sleep(NOT_READY_RETRY_DELAY)
-        raise AssertionError("unreachable")  # pragma: no cover
+    # A leaf: a file still behind the catalog is retried briefly, then reported
+    # as 503 with Retry-After rather than as an error.
+    return await bluesky.read_leaf(
+        adapter,
+        "/".join(segments),
+        retries=NOT_READY_RETRIES,
+        delay=NOT_READY_RETRY_DELAY,
+    )
 
 
 async def fill_data(root, segments, shape=None, fill_value=numpy.nan):
@@ -308,8 +239,7 @@ def _grid_from_spec(spec_json: str, motors_json: str) -> ScanGrid | None:
     caller falls back to binning the positions as they come. Cached: the spec
     of a run never changes, and this is asked for on every poll.
     """
-    spec = Spec.deserialize(json.loads(spec_json))
-    by_axis = stack2dimension(spec.calculate()).midpoints
+    by_axis = bluesky.spec_midpoints(json.loads(spec_json))
     axes = list(by_axis)
     letters = _axis_letters(axes, json.loads(motors_json))
     if "x" not in letters or "y" not in letters or len(set(letters)) != len(letters):
@@ -468,14 +398,12 @@ async def get_setpoints(root, uid):
     metadata = adapter.metadata()
     try:
         start = metadata["start"]
-        spec = Spec.deserialize(start["spec"])
+        by_axis = bluesky.spec_midpoints(start["spec"])
     except KeyError as e:
-        raise HTTPException(
-            status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Could not find 'start.spec' in metadata for '{uid}': {e}",
+        raise api.unprocessable(
+            f"Could not find 'start.spec' in metadata for '{uid}': {e}"
         ) from None
 
-    by_axis = stack2dimension(spec.calculate()).midpoints
     axes = list(by_axis)
     midpoints = [by_axis[axes[i]] for i in _xyz_order(axes, start.get("motors"))]
     x = midpoints[0]
@@ -519,6 +447,10 @@ async def _fetch_readback_yz(root, uid, scan_type, x_shape):
     return y, z
 
 
+def _axis_lengths(x, y, z) -> dict[str, int]:
+    return {"x": _channel_length(x), "y": _channel_length(y), "z": _channel_length(z)}
+
+
 async def get_readbacks(root, uid, readback_x):
     """
     Utility function to load readback positions (x, y, z) and detect scan type.
@@ -538,9 +470,8 @@ async def get_readbacks(root, uid, readback_x):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(
-            status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(f"Could not find readback data for '{uid = }': {e}"),
+        raise api.unprocessable(
+            f"Could not find readback data for '{uid = }': {e}"
         ) from None
 
     assert isinstance(readback_x, H5Dataset) or isinstance(readback_x, numpy.ndarray)
@@ -548,64 +479,26 @@ async def get_readbacks(root, uid, readback_x):
         root, uid, scan_type, readback_x.shape
     )
 
-    # x, y, and z are each fetched independently and can race a live write,
-    # landing at different lengths. Target the longest length seen on the
-    # first read and retry re-fetching all three until they reach it,
-    # falling back to truncating to the shortest if they don't converge
-    # within the retry budget -- same strategy as the cross-channel
-    # reconciliation in binned().
-    lengths = {
-        "x": _channel_length(readback_x),
-        "y": _channel_length(readback_y),
-        "z": _channel_length(readback_z),
-    }
-    target_len = max(lengths.values())
-    for attempt in range(CROSS_CHANNEL_RETRIES):
-        if min(lengths.values()) >= target_len:
-            break
-        logger.info(
-            "Cross-axis length mismatch for '%s' (attempt %d/%d): %s, "
-            "waiting to reach %d",
-            uid,
-            attempt + 1,
-            CROSS_CHANNEL_RETRIES,
-            lengths,
-            target_len,
-        )
-        await anyio.sleep(CROSS_CHANNEL_RETRY_DELAY)
-        try:
-            new_x, new_scan_type = await _fetch_readback_x(root, uid)
-            new_y, new_z = await _fetch_readback_yz(
-                root, uid, new_scan_type, new_x.shape
-            )
-        except Exception as e:
-            logger.info(
-                "Re-fetch failed while reconciling readback lengths for '%s': %s",
-                uid,
-                e,
-            )
-            break
-        readback_x, readback_y, readback_z, scan_type = (
-            new_x,
-            new_y,
-            new_z,
-            new_scan_type,
-        )
-        lengths = {
-            "x": _channel_length(readback_x),
-            "y": _channel_length(readback_y),
-            "z": _channel_length(readback_z),
-        }
-    else:
-        logger.info(
-            "Giving up on cross-axis reconciliation for '%s' after %d attempt(s), "
-            "falling back to shortest: %s",
-            uid,
-            CROSS_CHANNEL_RETRIES,
-            lengths,
-        )
+    # x, y and z are fetched separately and can race a live write: wait for them
+    # to reach one length, as load_points does across channels.
+    async def fetch():
+        x, scan_type = await _fetch_readback_x(root, uid)
+        y, z = await _fetch_readback_yz(root, uid, scan_type, x.shape)
+        return (x, y, z, scan_type), _axis_lengths(x, y, z)
 
-    common_len = min(target_len, min(lengths.values()))
+    first = (readback_x, readback_y, readback_z, scan_type)
+    (
+        (readback_x, readback_y, readback_z, scan_type),
+        lengths,
+        common_len,
+    ) = await bluesky.reconcile_lengths(
+        fetch,
+        (first, _axis_lengths(readback_x, readback_y, readback_z)),
+        uid,
+        retries=CROSS_CHANNEL_RETRIES,
+        delay=CROSS_CHANNEL_RETRY_DELAY,
+        what="axis",
+    )
     if any(length != common_len for length in lengths.values()):
         readback_x = readback_x[:common_len]
         readback_y = readback_y[:common_len]
@@ -614,7 +507,7 @@ async def get_readbacks(root, uid, readback_x):
     return numpy.array([readback_x, readback_y, readback_z]), scan_type
 
 
-@visr_router.get("/binned/{path:path}")
+@spectroscopy_router.get("/binned/{path:path}")
 async def binned(  # type: ignore
     path: str,
     request: Request,
@@ -630,12 +523,8 @@ async def binned(  # type: ignore
     slice_dim: list[str] | None = Query(  # noqa: B008
         None, description="Repeatable: dim:center:thickness"
     ),
-    principal: Principal | None = Depends(get_current_principal),  # type: ignore  # noqa: B008
-    root_tree=Depends(get_root_tree),  # type: ignore  # noqa: B008
-    session_state: dict = Depends(get_session_state),  # type: ignore  # noqa: B008
-    authn_access_tags: AccessTags | None = Depends(get_current_access_tags),  # type: ignore  # noqa: B008
-    authn_scopes: Scopes = Depends(get_current_scopes),  # type: ignore  # noqa: B008
-    _=Security(check_scopes, scopes=["read:data"]),  # noqa: B008
+    access: api.Access = Depends(api.access),  # noqa: B008
+    _=api.READ_DATA,
 ):
     """Fetch a folded representation of an array dataset.
 
@@ -673,8 +562,7 @@ async def binned(  # type: ignore
             ``|position - center| <= thickness`` are kept).
     """
     root = request.app.state.root_tree
-    segments = [s for s in path.strip("/").split("/") if s]
-    uid = segments[0]
+    uid = api.segments(path)[0]
 
     # A UI polls this several times a second per client while points arrive only
     # every couple of seconds, so identical requests share one computation (and
@@ -706,29 +594,14 @@ async def binned(  # type: ignore
             slice_dim,
         )
         payload = await anyio.to_thread.run_sync(_encode_json, output)
-        return payload, f'"{hashlib.sha1(payload).hexdigest()[:20]}"'
+        return payload, api.etag(payload)
 
     payload, etag = await _shared(key, compute)
     return _conditional(request, payload, "application/json", etag)
 
 
-def _encode_json(output: dict) -> bytes:
-    """Compact JSON, refusing NaN and infinities (which JSON can't carry)."""
-    return json.dumps(output, separators=(",", ":"), allow_nan=False).encode()
-
-
-def _conditional(request: Request, payload: bytes, media: str, tag: str) -> Response:
-    """The response, or 304 if the client already has it (``If-None-Match``).
-
-    The ETag is weak: Tiled's compression middleware may gzip the body and
-    keeps the header, so the tag can only promise the same content, not the
-    same bytes. Matching compares the quoted tag alone, so a client or proxy
-    sending it back in either form gets the 304.
-    """
-    headers = {"ETag": f"W/{tag}", "Cache-Control": "no-cache"}
-    if tag in request.headers.get("if-none-match", ""):
-        return Response(status_code=304, headers=headers)
-    return Response(payload, media_type=media, headers=headers)
+_encode_json = api.encode_json
+_conditional = api.conditional
 
 
 CAMERA_CHANNELS = ("RedTotal", "GreenTotal", "BlueTotal")
@@ -820,9 +693,8 @@ async def load_points(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(
-            status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(f"Could not find data channels for '{uid = }': {e}"),
+        raise api.unprocessable(
+            f"Could not find data channels for '{uid = }': {e}"
         ) from None
 
     # Get positions either from setpoints (spec) or readbacks
@@ -834,80 +706,44 @@ async def load_points(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(
-            status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(f"Could not find position data for '{uid = }': {e}"),
+        raise api.unprocessable(
+            f"Could not find position data for '{uid = }': {e}"
         ) from None
 
     # The three totals and the readbacks are each fetched independently and can
-    # race a live write, landing at different lengths. Target the longest length
-    # seen on the first read (an indication the others will reach it shortly),
-    # and retry re-fetching everything until they do. If they don't catch up
-    # within the retry budget, fall back to truncating to whatever the shortest
-    # currently is, so we always return a consistent (if possibly stale) image.
-    # Setpoints come from the spec and are complete from the start, so they take
-    # no part in this: waiting for the data to reach them would only ever time
-    # out while a scan is running.
-    def current_lengths() -> dict[str, int]:
+    # race a live write, landing at different lengths: wait for them to reach
+    # the longest seen first, else truncate to the shortest, so the image is
+    # always consistent (if possibly stale). Setpoints come from the spec and are
+    # complete from the start, so they take no part: waiting for the data to
+    # reach them would only ever time out while a scan is running.
+    def current_lengths(totals, readbacks) -> dict[str, int]:
         found = {
-            "RedTotal": _channel_length(red_total),
-            "GreenTotal": _channel_length(green_total),
-            "BlueTotal": _channel_length(blue_total),
+            name: _channel_length(t)
+            for name, t in zip(CAMERA_CHANNELS, totals, strict=True)
         }
         if not setpoints:
             found["readbacks"] = readbacks.shape[-1]
         return found
 
-    lengths = current_lengths()
-    target_len = max(lengths.values())
-    for attempt in range(CROSS_CHANNEL_RETRIES):
-        if min(lengths.values()) >= target_len:
-            break
-        logger.info(
-            "Cross-channel length mismatch for '%s' (attempt %d/%d): %s, "
-            "waiting to reach %d",
-            uid,
-            attempt + 1,
-            CROSS_CHANNEL_RETRIES,
-            lengths,
-            target_len,
-        )
-        await anyio.sleep(CROSS_CHANNEL_RETRY_DELAY)
-        try:
-            new_red_total = await get_data(root, [uid, "primary", "RedTotal"])
-            new_green_total = await get_data(root, [uid, "primary", "GreenTotal"])
-            new_blue_total = await get_data(root, [uid, "primary", "BlueTotal"])
-            if setpoints:
-                new_readbacks = readbacks
-            else:
-                new_readbacks, _ = await get_readbacks(root, uid, None)
-        except Exception as e:
-            logger.info(
-                "Re-fetch failed while reconciling channel lengths for '%s': %s",
-                uid,
-                e,
-            )
-            break
-        # Only commit the re-fetch once all four succeed together, so
-        # red_total/green_total/blue_total/readbacks and `lengths` never
-        # drift out of sync with each other.
-        red_total, green_total, blue_total, readbacks = (
-            new_red_total,
-            new_green_total,
-            new_blue_total,
-            new_readbacks,
-        )
-        lengths = current_lengths()
-    else:
-        logger.info(
-            "Giving up on cross-channel reconciliation for '%s' after %d attempt(s), "
-            "falling back to shortest: %s",
-            uid,
-            CROSS_CHANNEL_RETRIES,
-            lengths,
-        )
+    async def fetch():
+        totals = [await get_data(root, [uid, "primary", c]) for c in CAMERA_CHANNELS]
+        if setpoints:
+            new_readbacks = readbacks
+        else:
+            new_readbacks, _ = await get_readbacks(root, uid, None)
+        return (totals, new_readbacks), current_lengths(totals, new_readbacks)
 
-    common_len = min(target_len, min(lengths.values()), readbacks.shape[-1])
+    first = [red_total, green_total, blue_total]
+    (totals, readbacks), lengths, common_len = await bluesky.reconcile_lengths(
+        fetch,
+        ((first, readbacks), current_lengths(first, readbacks)),
+        uid,
+        retries=CROSS_CHANNEL_RETRIES,
+        delay=CROSS_CHANNEL_RETRY_DELAY,
+    )
+    red_total, green_total, blue_total = totals
+
+    common_len = min(common_len, readbacks.shape[-1])
     if any(length != common_len for length in lengths.values()) or (
         readbacks.shape[-1] != common_len
     ):
@@ -945,25 +781,22 @@ async def load_points(
                 center = float(center_str)
                 thickness = float(thick_str)
             except ValueError:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
+                raise api.bad_request(
+                    (
                         f"Invalid slice_dim format: {slice_spec}."
                         " Expected dim:center:thickness"
                     ),
                 ) from None
             if dim < 0 or dim >= readbacks.shape[0]:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
+                raise api.bad_request(
+                    (
                         f"slice_dim index {dim} is out of range"
                         f" (0-{readbacks.shape[0] - 1})"
                     ),
                 )
             if dim in (x_dim_index, y_dim_index):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"slice_dim cannot contain x or y dimension {dim}",
+                raise api.bad_request(
+                    f"slice_dim cannot contain x or y dimension {dim}"
                 )
             mask &= numpy.abs(readbacks[dim, :] - center) <= thickness
 
@@ -984,9 +817,8 @@ async def load_points(
                 for axis, dim in (("x", x_dim_index), ("y", y_dim_index))
                 if not numpy.isfinite(readbacks[dim]).any()
             ]
-            raise HTTPException(
-                status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=(
+            raise api.unprocessable(
+                (
                     f"Run '{uid}' has no recorded "
                     f"{' or '.join(missing) or 'x and y'} positions to bin by"
                 ),
@@ -1126,7 +958,7 @@ def _beam_from_metadata(start: dict) -> tuple[float, float] | None:
     return None
 
 
-@visr_router.get("/render/{path:path}")
+@spectroscopy_router.get("/render/{path:path}")
 async def render(  # type: ignore
     path: str,
     request: Request,
@@ -1148,12 +980,8 @@ async def render(  # type: ignore
     line_width: float = 1.5,
     line_opacity: float = 0.35,
     slice_dim: list[str] | None = Query(None),  # noqa: B008
-    principal: Principal | None = Depends(get_current_principal),  # type: ignore  # noqa: B008
-    root_tree=Depends(get_root_tree),  # type: ignore  # noqa: B008
-    session_state: dict = Depends(get_session_state),  # type: ignore  # noqa: B008
-    authn_access_tags: AccessTags | None = Depends(get_current_access_tags),  # type: ignore  # noqa: B008
-    authn_scopes: Scopes = Depends(get_current_scopes),  # type: ignore  # noqa: B008
-    _=Security(check_scopes, scopes=["read:data"]),  # noqa: B008
+    access: api.Access = Depends(api.access),  # noqa: B008
+    _=api.READ_DATA,
 ):
     """Draw a run's points into an image for a viewport (prototype).
 
@@ -1179,27 +1007,19 @@ async def render(  # type: ignore
     the PNG has the lines drawn in.
     """
     if kind not in RENDER_KINDS:
-        raise HTTPException(
-            status_code=400, detail=f"kind must be one of {RENDER_KINDS}"
-        )
+        raise api.bad_request(f"kind must be one of {RENDER_KINDS}")
     if format not in ("json", "png"):
-        raise HTTPException(status_code=400, detail="format must be json or png")
+        raise api.bad_request("format must be json or png")
     if format == "png" and channel not in rendering.CHANNEL_COLOUR:
-        raise HTTPException(
-            status_code=400,
-            detail=f"channel must be one of {tuple(rendering.CHANNEL_COLOUR)}",
+        raise api.bad_request(
+            f"channel must be one of {tuple(rendering.CHANNEL_COLOUR)}"
         )
     if not 1 <= size <= MAX_RENDER_SIZE:
-        raise HTTPException(
-            status_code=400, detail=f"size must be 1..{MAX_RENDER_SIZE}"
-        )
+        raise api.bad_request(f"size must be 1..{MAX_RENDER_SIZE}")
     if not (0 < line_width <= 20 and 0 <= line_opacity <= 1):
-        raise HTTPException(
-            status_code=400,
-            detail="line_width must be in (0, 20], line_opacity in [0, 1]",
-        )
+        raise api.bad_request("line_width must be in (0, 20], line_opacity in [0, 1]")
     root = request.app.state.root_tree
-    uid = [s for s in path.strip("/").split("/") if s][0]
+    uid = api.segments(path)[0]
     # Shared like /binned's results, and with the same caveat about access control.
     key = (
         "render",
@@ -1222,9 +1042,7 @@ async def render(  # type: ignore
         # the grid the points were placed on, which may have x and y swapped
         x, y, offset, grid = points.x, points.y, points.offset, points.grid
         if format == "png" and channel not in points.data:
-            raise HTTPException(
-                status_code=404, detail=f"run {uid} has no {channel} channel"
-            )
+            raise api.not_found(f"run {uid} has no {channel} channel")
 
         def values_of(name):
             """A channel's values, one per point: a diode channel behind the
@@ -1253,7 +1071,7 @@ async def render(  # type: ignore
             for v, e in zip((x0, x1, y0, y1), extent, strict=True)
         ]
         if bounds[0] == bounds[1] or bounds[2] == bounds[3]:
-            raise HTTPException(status_code=400, detail="the viewport has no area")
+            raise api.bad_request("the viewport has no area")
         viewport = rendering.Viewport.fit(
             bounds[0], bounds[1], bounds[2], bounds[3], size
         )
@@ -1272,9 +1090,8 @@ async def render(  # type: ignore
                 if beam is None and step is not None:
                     beam, source = step, "scan step"
             if beam is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"{kind} needs beam_x/beam_y without a beam size or grid",
+                raise api.bad_request(
+                    f"{kind} needs beam_x/beam_y without a beam size or grid"
                 )
             details["beam"] = {"x": beam[0], "y": beam[1], "source": source}
 
@@ -1294,9 +1111,8 @@ async def render(  # type: ignore
             size_x = cell_x if cell_x is not None else (step[0] if step else None)
             size_y = cell_y if cell_y is not None else (step[1] if step else None)
             if size_x is None or size_y is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail="rectangles need cell_x/cell_y if the run has no scan grid",
+                raise api.bad_request(
+                    "rectangles need cell_x/cell_y if the run has no scan grid"
                 )
             details["cell"] = {"x": size_x, "y": size_y}
 
@@ -1374,7 +1190,7 @@ async def render(  # type: ignore
                 return _encode_json(output), "application/json"
 
         payload, media = await anyio.to_thread.run_sync(produce)
-        return payload, f'"{hashlib.sha1(payload).hexdigest()[:20]}"', media
+        return payload, api.etag(payload), media
 
     payload, etag, media = await _shared(key, compute)
     return _conditional(request, payload, media, etag)
